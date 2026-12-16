@@ -11,7 +11,7 @@
 #               bash master_script.sh --help
 # =============================================================================
 
-MS_VERSION="1.0.0"
+MS_VERSION="1.1.0"
 
 # ---- paths (overridable for testing) ----------------------------------------
 MS_ETC="${MS_ETC:-/etc/master_script}"
@@ -1748,6 +1748,145 @@ view_log() {
 }
 
 # =============================================================================
+#  LOGS — every component's logs in one place
+# =============================================================================
+LOG_LINES=100
+
+# page_out → pager on a terminal, plain output otherwise
+page_out() { if [[ -t 1 ]] && command -v less >/dev/null; then less -R +G; else cat; fi; }
+
+# follow_cmd cmd… → live view; Ctrl+C returns to the menu instead of quitting
+follow_cmd() {
+  info "Following live — press Ctrl+C to stop."
+  trap ':' INT
+  "$@"
+  trap 'echo; warn "Interrupted."; exit 130' INT
+  echo
+}
+
+app_present() { [[ -f "$MS_OPT/$1/docker-compose.yml" ]] && docker_ok; }
+no_log() { warn "$1"; pause; }
+
+# log_src ID → prints "kind|target|label" for each log source
+log_src() {
+  case "$1" in
+    script)   echo "file|$MS_LOG|master_script" ;;
+    jitsi)    echo "docker|jitsi|Jitsi containers" ;;
+    owncloud) echo "docker|owncloud|ownCloud containers"; echo "ocfile|owncloud|ownCloud application log (owncloud.log)" ;;
+    wireguard) echo "docker|wireguard|wg-easy container" ;;
+    openvpn)  echo "journal|openvpn-server@server|OpenVPN service"; echo "file|/var/log/openvpn/status.log|OpenVPN connected clients"; echo "file|$MS_OPT/openvpn/openvpn-install.log|OpenVPN installer" ;;
+    nginx)    local f; for f in /var/log/nginx/ms-*.log /var/log/nginx/error.log; do [[ -f "$f" ]] && echo "file|$f|$(basename "$f")"; done ;;
+    fail2ban) echo "file|/var/log/fail2ban.log|fail2ban" ;;
+    ufw)      if [[ -f /var/log/ufw.log ]]; then echo "file|/var/log/ufw.log|UFW"; else echo "kgrep|UFW|UFW (kernel log)"; fi
+              echo "kgrep|UFW DOCKER BLOCK|Blocked by Docker/UFW fix" ;;
+    ssh)      echo "journal|ssh|SSH service"; [[ -f /var/log/auth.log ]] && echo "file|/var/log/auth.log|auth.log" ;;
+    certs)    echo "file|/var/log/letsencrypt/letsencrypt.log|certbot" ;;
+    updates)  echo "file|/var/log/unattended-upgrades/unattended-upgrades.log|unattended-upgrades" ;;
+  esac
+}
+
+# log_show kind target mode(view|follow) [lines]
+log_show() {
+  local kind="$1" tgt="$2" mode="$3" n="${4:-$LOG_LINES}"
+  case "$kind" in
+    file)
+      [[ -f "$tgt" ]] || { no_log "No log yet at $tgt"; return; }
+      if [[ "$mode" == follow ]]; then follow_cmd tail -n 20 -F "$tgt"; else tail -n "$n" "$tgt" | page_out; fi ;;
+    journal)
+      command -v journalctl >/dev/null || { no_log "journalctl is not available."; return; }
+      if [[ "$mode" == follow ]]; then follow_cmd journalctl -u "$tgt" -n 20 -f --no-pager; else journalctl -u "$tgt" -n "$n" --no-pager | page_out; fi ;;
+    kgrep)
+      if [[ -f /var/log/kern.log ]]; then
+        if [[ "$mode" == follow ]]; then follow_cmd bash -c "tail -n 0 -F /var/log/kern.log | grep --line-buffered -F '$tgt'"
+        else grep -F "$tgt" /var/log/kern.log | tail -n "$n" | page_out; fi
+      else
+        if [[ "$mode" == follow ]]; then follow_cmd journalctl -k -f --no-pager --grep "$tgt"
+        else journalctl -k -n "$n" --no-pager --grep "$tgt" | page_out; fi
+      fi ;;
+    docker)
+      app_present "$tgt" || { no_log "${STAGE_TITLE[$tgt]} is not installed (or Docker is not running)."; return; }
+      if [[ "$mode" == follow ]]; then follow_cmd compose "$tgt" logs -f --tail 20; else compose "$tgt" logs --no-color --tail "$n" 2>&1 | page_out; fi ;;
+    ocfile)
+      app_present owncloud || { no_log "ownCloud is not installed."; return; }
+      if [[ "$mode" == follow ]]; then follow_cmd compose owncloud exec -T owncloud tail -n 20 -F /mnt/data/files/owncloud.log
+      else compose owncloud exec -T owncloud tail -n "$n" /mnt/data/files/owncloud.log 2>&1 | page_out; fi ;;
+  esac
+}
+
+# log_pick ID → lets you choose one source of a component, then view/follow
+log_pick() {
+  local id="$1" srcs=() line c i n mode kind tgt
+  while IFS= read -r line; do [[ -n "$line" ]] && srcs+=("$line"); done < <(log_src "$id")
+  (( ${#srcs[@]} == 0 )) && { no_log "No logs found for this component yet."; return; }
+  if (( ${#srcs[@]} == 1 )); then line="${srcs[0]}"
+  else
+    echo; for i in "${!srcs[@]}"; do printf '   %d) %s\n' $((i+1)) "${srcs[$i]##*|}"; done; echo "   0) Back"
+    read -r -p "  Which log: " c || return
+    [[ "$c" =~ ^[0-9]+$ ]] && (( c >= 1 && c <= ${#srcs[@]} )) || return
+    line="${srcs[$((c-1))]}"
+  fi
+  echo "   ${C_BOLD}v${C_0}) view last lines   ${C_BOLD}f${C_0}) follow live   ${C_BOLD}0${C_0}) back"
+  read -r -p "  Choose [v/f/0]: " mode || return
+  case "$mode" in
+    v|V|"") ask n "How many lines" "$LOG_LINES"; [[ "$n" =~ ^[0-9]+$ ]] || n=$LOG_LINES
+            IFS='|' read -r kind tgt _ <<<"$line"; log_show "$kind" "$tgt" view "$n" ;;
+    f|F)    IFS='|' read -r kind tgt _ <<<"$line"; log_show "$kind" "$tgt" follow ;;
+  esac
+}
+
+# log_search → one word or IP across every log (files, journal, containers)
+log_search() {
+  local term days f s out
+  ask term "Search for (text or IP, case-insensitive)"; [[ -z "$term" ]] && return
+  ask days "Search the systemd journal for the last N days" "7"; [[ "$days" =~ ^[0-9]+$ ]] || days=7
+  {
+    printf '=== Search for "%s" — %s ===\n' "$term" "$(date '+%F %T')"
+    for f in "$MS_LOG" /var/log/nginx/*.log /var/log/fail2ban.log /var/log/ufw.log /var/log/auth.log \
+             /var/log/kern.log /var/log/letsencrypt/letsencrypt.log /var/log/openvpn/status.log \
+             /var/log/unattended-upgrades/unattended-upgrades.log; do
+      [[ -f "$f" ]] || continue
+      out="$(grep -a -i -F -- "$term" "$f" 2>/dev/null | tail -n 50)"
+      [[ -n "$out" ]] && printf '\n--- %s ---\n%s\n' "$f" "$out"
+    done
+    if command -v journalctl >/dev/null; then
+      out="$(journalctl --since "${days} days ago" --no-pager -u ssh -u openvpn-server@server -k 2>/dev/null | grep -a -i -F -- "$term" | tail -n 50)"
+      [[ -n "$out" ]] && printf '\n--- journal (ssh, openvpn, kernel; last %s days) ---\n%s\n' "$days" "$out"
+    fi
+    for s in jitsi owncloud wireguard; do
+      app_present "$s" || continue
+      out="$(compose "$s" logs --no-color --since "$((days*24))h" 2>&1 | grep -a -i -F -- "$term" | tail -n 50)"
+      [[ -n "$out" ]] && printf '\n--- %s containers ---\n%s\n' "$s" "$out"
+    done
+    printf '\n=== end of results (up to 50 lines per log) ===\n'
+  } | page_out
+  [[ -t 1 ]] || pause
+}
+
+menu_logs() {
+  local c
+  while true; do
+    title "Logs"
+    cat <<'EOF'
+   1) master_script (every run of this script)   7) fail2ban (bans / unbans)
+   2) Jitsi Meet containers                      8) UFW firewall + Docker blocks
+   3) ownCloud containers + owncloud.log         9) SSH logins
+   4) WireGuard (wg-easy) container             10) Certificates (certbot)
+   5) OpenVPN service + connected clients       11) Security updates
+   6) Nginx (per site access / error)
+   s) Search all logs for a word or IP           0) Back
+EOF
+    read -r -p "  Choose: " c || return
+    case "$c" in
+      1) log_pick script ;;  2) log_pick jitsi ;;  3) log_pick owncloud ;;  4) log_pick wireguard ;;
+      5) log_pick openvpn ;; 6) log_pick nginx ;;  7) log_pick fail2ban ;;  8) log_pick ufw ;;
+      9) log_pick ssh ;;    10) log_pick certs ;; 11) log_pick updates ;;
+      s|S) log_search ;;
+      0|b|q) return ;;
+    esac
+  done
+}
+
+# =============================================================================
 #  UNINSTALL ONE COMPONENT (others untouched)
 # =============================================================================
 uninstall_component() {
@@ -1901,13 +2040,14 @@ main_menu() {
    8) Certificates      – list & renew
    9) Uninstall one component
    ${C_R}x) ERASE EVERYTHING${C_0}
-   h) Hardening / SSH   r) Refresh   l) Log   q) Quit
+   l) Logs (all components)
+   h) Hardening / SSH   r) Refresh   q) Quit
 EOF
     read -r -p "  Choose [1-9/x/h/r/l/q]: " c || exit 0
     case "$c" in
       1) menu_install ;;  2) menu_jitsi ;;  3) menu_owncloud ;;  4) menu_openvpn ;;  5) menu_wireguard ;;
       6) menu_firewall ;; 7) menu_fail2ban ;; 8) menu_certs ;; 9) menu_uninstall ;;
-      x|X) menu_erase ;; h|H) menu_harden ;; l|L) view_log ;; r|R) : ;;
+      x|X) menu_erase ;; h|H) menu_harden ;; l|L) menu_logs ;; r|R) : ;;
       q|Q|0) echo; ok "Bye."; exit 0 ;;
       *) warn "Unknown choice." ;;
     esac

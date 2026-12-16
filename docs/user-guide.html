@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Master script guide</title>
-<meta name="claude:search" content="The user guide for a single bash script that sets up and manages Jitsi Meet, ownCloud, OpenVPN and WireGuard on Ubuntu Server, with firewall and fail2ban hardening. It shows the gated install stages, the full menu tree, keyboard navigation, ports per component, isolated uninstall, erase-everything, test results and what to prepare before running. Looks like a technical runbook with a terminal mock-up and a stage pipeline.">
+<meta name="claude:search" content="The user guide for a single bash script that sets up and manages Jitsi Meet, ownCloud, OpenVPN and WireGuard on Ubuntu Server, with firewall and fail2ban hardening. It shows the gated install stages, the full menu tree, keyboard navigation, ports per component, a logs menu, isolated uninstall, erase-everything, test results and what to prepare before running. Looks like a technical runbook with a terminal mock-up and a stage pipeline.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;600&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
 <style>
@@ -73,7 +73,7 @@ footer{font-size:14px;color:var(--mute)}
  <div class="in">
   <h1>Master script: one guided, gated setup for your Ubuntu server</h1>
   <p>A single file, <code>master_script.sh</code>, installs and manages Jitsi Meet, ownCloud 10, OpenVPN and WireGuard, all behind one Nginx proxy with Let's Encrypt and hardened with UFW and fail2ban. Each stage must pass its check before the next one unlocks, and every run starts with a status dashboard.</p>
-  <p class="note">master_script.sh v1.0.0. Target: Ubuntu Server 24.04 and 26.04.</p>
+  <p class="note">master_script.sh v1.1.0. Target: Ubuntu Server 24.04 and 26.04.</p>
   <ol class="pipe">
    <li><b>0 · Pre-flight</b><span>system checks</span></li>
    <li><b>1 · Base</b><span>Docker engine</span></li>
@@ -98,6 +98,7 @@ footer{font-size:14px;color:var(--mute)}
  <a href="#uninstall">Uninstall</a>
  <a href="#erase">Erase all</a>
  <a href="#safety">Safety rules</a>
+ <a href="#logs">Logs</a>
  <a href="#files">Files</a>
  <a href="#tests">Test results</a>
  <a href="#decisions">Decisions</a>
@@ -137,7 +138,7 @@ sudo bash master_script.sh --status   # dashboard only</pre></div>
      <tr><td><kbd>1</kbd>–<kbd>9</kbd></td><td>Open that option</td></tr>
      <tr><td><kbd>0</kbd> / <kbd>b</kbd></td><td>Back one level</td></tr>
      <tr><td><kbd>r</kbd></td><td>Refresh the status dashboard</td></tr>
-     <tr><td><kbd>l</kbd></td><td>View the log</td></tr>
+     <tr><td><kbd>l</kbd></td><td>Open the Logs menu (every component)</td></tr>
      <tr><td><kbd>q</kbd></td><td>Quit from the main menu (sub-menus: <kbd>0</kbd> or <kbd>q</kbd> go back)</td></tr>
      <tr><td><kbd>Enter</kbd></td><td>Accept the default shown in <code>[brackets]</code></td></tr>
      <tr><td><kbd>y</kbd></td><td>Confirm a change. Risky changes default to No</td></tr>
@@ -176,7 +177,8 @@ sudo bash master_script.sh --status   # dashboard only</pre></div>
    8) Certificates      – list &amp; renew
    9) Uninstall one component
    <span class="r">x) ERASE EVERYTHING</span>
-   h) Hardening / SSH   r) Refresh   l) Log   q) Quit
+   l) Logs (all components)
+   h) Hardening / SSH   r) Refresh   q) Quit
   Choose [1-9/x/h/r/l/q]: <span class="g">▌</span></pre>
  </div>
  <p class="in" style="font-size:14px;color:var(--mute);margin-top:12px">Example screen with sample values.</p>
@@ -247,8 +249,13 @@ sudo bash master_script.sh --status   # dashboard only</pre></div>
     ├── h) Hardening / SSH
     │     1 Re-run SSH hardening · 2 Re-apply Docker/UFW fix
     │     3 Automatic security updates · 4 Run Hardening stage again · 0 Back
+    ├── l) Logs
+    │     1 master_script · 2 Jitsi · 3 ownCloud (+ owncloud.log) · 4 WireGuard
+    │     5 OpenVPN (+ connected clients) · 6 Nginx per site · 7 fail2ban
+    │     8 UFW + Docker blocks · 9 SSH · 10 Certificates · 11 Security updates
+    │     s Search all logs for a word or IP · 0 Back
+    │       each log: v view last N lines · f follow live (Ctrl+C returns to menu)
     ├── r) Refresh status
-    ├── l) View log
     └── q) Quit</pre></div>
  </div>
 </section>
@@ -392,6 +399,32 @@ sudo bash master_script.sh --status   # dashboard only</pre></div>
  </div>
 </section>
 
+<section class="band" id="logs">
+ <div class="in">
+  <h2>Every component's logs in one menu</h2>
+  <p>Press <kbd>l</kbd> on the main screen. Pick a component, then <b>v</b> to view the last lines (you choose how many) or <b>f</b> to follow live; Ctrl+C stops following and returns to the menu. <b>s</b> searches every log for a word or IP address, for example to see where a banned IP appeared.</p>
+  <div class="scroll">
+  <table class="stack">
+   <thead><tr><th>Menu</th><th>Component</th><th>Where the log lives</th></tr></thead>
+   <tbody>
+    <tr><td>1</td><td>master_script</td><td><code>/var/log/master_script.log</code> (every step and command output)</td></tr>
+    <tr><td>2</td><td>Jitsi Meet</td><td>Docker container logs (web, prosody, jicofo, jvb)</td></tr>
+    <tr><td>3</td><td>ownCloud</td><td>Docker container logs and <code>owncloud.log</code> inside the data volume</td></tr>
+    <tr><td>4</td><td>WireGuard</td><td>wg-easy container log</td></tr>
+    <tr><td>5</td><td>OpenVPN</td><td>systemd journal, <code>/var/log/openvpn/status.log</code> (connected clients), installer log</td></tr>
+    <tr><td>6</td><td>Nginx</td><td><code>/var/log/nginx/ms-&lt;component&gt;.access.log</code> and <code>.error.log</code></td></tr>
+    <tr><td>7</td><td>fail2ban</td><td><code>/var/log/fail2ban.log</code></td></tr>
+    <tr><td>8</td><td>UFW</td><td><code>/var/log/ufw.log</code> or the kernel log; Docker-fix blocks tagged <code>[UFW DOCKER BLOCK]</code></td></tr>
+    <tr><td>9</td><td>SSH</td><td>systemd journal and <code>/var/log/auth.log</code></td></tr>
+    <tr><td>10</td><td>Certificates</td><td><code>/var/log/letsencrypt/letsencrypt.log</code></td></tr>
+    <tr><td>11</td><td>Security updates</td><td><code>/var/log/unattended-upgrades/</code></td></tr>
+   </tbody>
+  </table>
+  </div>
+  <p>Container logs are capped at 3 × 10 MB per container and are deleted when a component is uninstalled or erased.</p>
+ </div>
+</section>
+
 <section class="band alt" id="files">
  <div class="in">
   <h2>Where things live on the server</h2>
@@ -423,6 +456,7 @@ sudo bash master_script.sh --status   # dashboard only</pre></div>
    <thead><tr><th>Area</th><th>Result</th><th>How</th></tr></thead>
    <tbody>
     <tr><td>Script quality</td><td class="pass">Passed</td><td>shellcheck at all levels and bash -n: no findings</td></tr>
+    <tr><td>Logs menu (v1.1.0)</td><td class="pass">Passed</td><td>View, picker, follow with Ctrl+C back to menu, IP search across logs, not-installed message</td></tr>
     <tr><td>Helper logic</td><td class="pass">32 / 32</td><td>Unit tests: state, input checks, port claims, UFW rule parsing, stage order</td></tr>
     <tr><td>Menus and gates</td><td class="pass">Passed</td><td>Scripted key presses: locked stages, failed gate with retry, both erase cancels</td></tr>
     <tr><td>ownCloud</td><td class="pass">Passed</td><td>Real containers: install, DB/Redis not published, users, Marketplace, backup, uninstall</td></tr>
@@ -468,7 +502,7 @@ sudo bash master_script.sh --status   # dashboard only</pre></div>
  </div>
 </section>
 
-<footer class="band"><div class="in">User guide for master_script.sh v1.0.0 · github.com/macman2030/master_script</div></footer>
+<footer class="band"><div class="in">User guide for master_script.sh v1.1.0 · github.com/macman2030/master_script</div></footer>
 
 <script>
 {
