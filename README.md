@@ -27,7 +27,8 @@ sudo bash master_script.sh --status
 Every run opens with a status dashboard. Stages unlock in order and must pass their gate check:
 Pre-flight → Base + Docker → Hardening → Nginx → Domains → Jitsi / ownCloud / OpenVPN / WireGuard.
 
-Navigation: numbers open options, `0`/`b` back, `r` refresh, `l` log, `q` quit.
+Navigation: numbers open options, `0`/`b` back, `r` refresh, `l` logs, `q` quit.
+The Logs menu (`l`) shows every component's logs, can follow them live, and searches all logs for a word or IP.
 Each component opens only its own ports (UFW rules tagged `ms:<component>`) and can be uninstalled
 without touching the others (menu `9`). Menu `x` erases everything after typing `ERASE EVERYTHING`
 and a 10-second countdown; SSH access is kept.
