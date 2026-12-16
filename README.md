@@ -9,6 +9,11 @@ A guided, gated bash script for **Ubuntu Server 24.04 / 26.04** that installs an
 - **Nginx + Let's Encrypt** as the single HTTPS entry point, one subdomain per service
 - **Hardening**: UFW, fail2ban, SSH hardening, automatic security updates, Docker/UFW leak fix
 
+## User guide
+
+The full illustrated guide (menu tree, stages and gates, ports, uninstall, erase, test results) is in
+[`docs/user-guide.html`](docs/user-guide.html). Download it and open it in a browser.
+
 ## Run
 
 ```bash
