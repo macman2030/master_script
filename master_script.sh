@@ -1,44 +1,53 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  master_script.sh — guided, gated server setup for Ubuntu Server 24.04 / 26.04
+#  master_script.sh — guided server setup for Ubuntu Server 24.04 / 26.04
 #
-#  Components : Jitsi Meet (Docker) · ownCloud 10 (Docker) · OpenVPN (angristan)
-#               WireGuard (wg-easy, Docker) · Nginx + Let's Encrypt front proxy
-#  Hardening  : UFW · fail2ban · SSH · unattended-upgrades · Docker/UFW leak fix
+#  Components : Jitsi Meet (Docker) · ownCloud 10 (Docker)
+#               OpenVPN (angristan/openvpn-install) · WireGuard (angristan/wireguard-install)
+#  Shared     : Docker · Nginx + Let's Encrypt (installed automatically when needed)
+#  Security   : UFW · fail2ban · SSH hardening · automatic updates · Docker/UFW leak fix
+#  Extras     : encrypted backups (age) · self-healing · logs · privacy defaults
 #
-#  Usage      : sudo bash master_script.sh            (interactive menu)
-#               sudo bash master_script.sh --status   (dashboard only)
+#  Usage      : sudo bash master_script.sh                    (guided menu)
+#               sudo bash master_script.sh --status           (status only)
+#               sudo bash master_script.sh --config FILE      (unattended install)
 #               bash master_script.sh --help
 # =============================================================================
 
-MS_VERSION="1.1.0"
+MS_VERSION="3.0.0"
 
 # ---- paths (overridable for testing) ----------------------------------------
 MS_ETC="${MS_ETC:-/etc/master_script}"
 MS_OPT="${MS_OPT:-/opt/master_script}"
 MS_LOG="${MS_LOG:-/var/log/master_script.log}"
+MS_BKP="${MS_BKP:-/var/backups/master_script}"
 MS_STATE="$MS_ETC/state.conf"
 MS_GATES="$MS_ETC/gates"
-MS_BACKUP="$MS_ETC/backup"
+MS_BACKUP="$MS_ETC/backup"          # copies of config files before edits
+MS_ALERTS="$MS_ETC/alerts"
+MS_AGE_PUB="$MS_ETC/backup.pub"     # public key only; the private key never stays here
+MS_SELF="$MS_OPT/master_script.sh"  # copy used by the scheduled tasks
 MS_ACME_ROOT="/var/www/ms-acme"
 MS_OVPN_CLIENTS="/root/ovpn-clients"
+MS_WG_CLIENTS="/root/wg-clients"
 MS_SYSCTL="/etc/sysctl.d/99-master-script.conf"
+MS_LOCK="/run/master_script.lock"
+MS_TMUX="master_script"
 
-STAGES=(preflight base harden proxy domains jitsi owncloud openvpn wireguard)
+# ---- pinned, tested upstream versions (change only through Upgrade) ---------
+PIN_JITSI="stable-11509-2"
+PIN_OWNCLOUD="10.16.8"
+PIN_MARIADB="10.11"
+PIN_REDIS="7"
+PIN_OVPN_COMMIT="b330a02a1a3004a40698a9f3f98305e2b56dc75b"
+PIN_WG_COMMIT="76c22c1f7cbd8fef329434c1ad33697bc6336bdb"
+
 APPS=(jitsi owncloud openvpn wireguard)
-
+WEB_APPS=(jitsi owncloud)
 declare -A STAGE_TITLE=(
-  [preflight]="Pre-flight checks"      [base]="Base system + Docker"
-  [harden]="Hardening (UFW, fail2ban, SSH)" [proxy]="Nginx + certbot proxy"
-  [domains]="Domains & certificates"   [jitsi]="Jitsi Meet"
-  [owncloud]="ownCloud 10"             [openvpn]="OpenVPN"
-  [wireguard]="WireGuard (wg-easy)"
-)
-# Stages that must have passed before a stage unlocks
-declare -A STAGE_DEPS=(
-  [preflight]=""            [base]="preflight"     [harden]="base"
-  [proxy]="harden"          [domains]="proxy"      [jitsi]="domains"
-  [owncloud]="domains"      [openvpn]="harden"     [wireguard]="domains"
+  [harden]="Firewall & SSH"   [base]="Docker"          [proxy]="Web proxy"
+  [jitsi]="Jitsi Meet"        [owncloud]="ownCloud"    [openvpn]="OpenVPN"
+  [wireguard]="WireGuard"
 )
 
 # ---- colours ------------------------------------------------------------------
@@ -48,6 +57,7 @@ if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
 else
   C_R=""; C_G=""; C_Y=""; C_B=""; C_C=""; C_W=""; C_D=""; C_BOLD=""; C_0=""
 fi
+STAR="${C_Y}★${C_0}"
 
 # ---- output helpers -----------------------------------------------------------
 _ts()    { date '+%F %T'; }
@@ -58,13 +68,14 @@ warn()   { printf '%s⚠%s  %s\n' "$C_Y" "$C_0" "$*"; log "WARN  $*"; }
 err()    { printf '%s✖%s %s\n' "$C_R" "$C_0" "$*" >&2; log "ERROR $*"; }
 hr()     { printf '%s%s%s\n' "$C_D" "────────────────────────────────────────────────────────────" "$C_0"; }
 title()  { echo; printf '%s%s %s %s\n' "$C_B$C_BOLD" "▌" "$*" "$C_0"; hr; }
-pause()  { echo; read -r -p "  Press Enter to continue… " _ || true; }
+pause()  { [[ -n "${MS_UNATTENDED:-}" ]] && return 0; echo; read -r -p "  Press Enter to continue… " _ || true; }
 
-# run "description" cmd args…  → output goes to the log; prints ✔ or ✖
+# run "description" cmd args…  → command output goes to the log, the command line
+# itself is NEVER logged (it may contain passwords); prints ✔ or ✖
 run() {
   local desc="$1"; shift
   printf '  %s…%s %s' "$C_D" "$C_0" "$desc"
-  log "RUN   $desc :: $*"
+  log "RUN   $desc"
   if "$@" >>"$MS_LOG" 2>&1; then
     printf '\r  %s✔%s %s\n' "$C_G" "$C_0" "$desc"; return 0
   else
@@ -74,28 +85,75 @@ run() {
   fi
 }
 
-# ---- input helpers ------------------------------------------------------------
-# ask VAR "Question" "default"
+# ---- answers file (--config) ------------------------------------------------
+declare -A ANSWERS=()
+load_answers() {   # KEY=VALUE lines; never sourced, keys must be UPPER_CASE
+  local f="$1" k v
+  [[ -r "$f" ]] || { err "Cannot read answers file $f"; return 1; }
+  while IFS='=' read -r k v; do
+    [[ "$k" =~ ^[A-Z][A-Z0-9_]*$ ]] || continue
+    v="${v%$'\r'}"; v="${v#\"}"; v="${v%\"}"
+    ANSWERS[$k]="$v"
+  done <"$f"
+  MS_UNATTENDED=1
+}
+answer() { [[ -n "${ANSWERS[$1]+x}" ]] && { printf '%s' "${ANSWERS[$1]}"; return 0; }; return 1; }
+
+# ---- input helpers (numbers everywhere; Enter = 0) --------------------------
+# choose VAR max ["prompt"] → reads a number 0..max (Enter = 0)
+choose() {
+  local _ch_v="$1" _ch_max="$2" _ch_p="${3:-Choose}" _ch_a
+  while true; do
+    read -r -p "  $_ch_p [0]: " _ch_a || _ch_a=0
+    _ch_a="${_ch_a//[[:space:]]/}"; _ch_a="${_ch_a:-0}"
+    if [[ "$_ch_a" =~ ^[0-9]+$ ]] && (( 10#$_ch_a <= _ch_max )); then printf -v "$_ch_v" '%s' "$((10#$_ch_a))"; return 0; fi
+    warn "Type a number from 0 to $_ch_max."
+  done
+}
+# pick VAR KEY "Question" "Option 1" "Option 2" … → prints numbered options and
+# "0) <zero-label>" (PICK_ZERO, default "Skip"); Enter = 0. Answers file: KEY=<number>
+PICK_ZERO="Skip"
+pick() {
+  local _pk_v="$1" _pk_key="$2" _pk_q="$3"; shift 3
+  local _pk_i=1 _pk_o _pk_a
+  if [[ -n "$_pk_key" ]] && _pk_a="$(answer "$_pk_key")"; then printf -v "$_pk_v" '%s' "$_pk_a"; PICK_ZERO="Skip"; return 0; fi
+  echo "  $_pk_q"
+  for _pk_o in "$@"; do printf '    %d) %s\n' "$_pk_i" "$_pk_o"; _pk_i=$((_pk_i+1)); done
+  printf '    0) %s\n' "$PICK_ZERO"
+  choose _pk_a $(( _pk_i - 1 ))
+  PICK_ZERO="Skip"
+  printf -v "$_pk_v" '%s' "$_pk_a"
+}
+# yn KEY "Question" yes|no ["why"] → numbered Yes/No, ★ on the recommended one;
+# 0 / Enter = skip (= No). Answers file: KEY=1|2|yes|no
+yn() {
+  local _yn_key="$1" _yn_q="$2" _yn_rec="$3" _yn_why="${4:-}" _yn_c _yn_y="Yes" _yn_n="No" _yn_a
+  if [[ -n "$_yn_key" ]] && _yn_a="$(answer "$_yn_key")"; then [[ "$_yn_a" =~ ^(1|y|Y|yes|YES|true)$ ]]; return; fi
+  if [[ "$_yn_rec" == yes ]]; then _yn_y="Yes $STAR${_yn_why:+ — $_yn_why}"; else _yn_n="No $STAR${_yn_why:+ — $_yn_why}"; fi
+  pick _yn_c "" "$_yn_q" "$_yn_y" "$_yn_n"
+  [[ "$_yn_c" == 1 ]]
+}
+# ask VAR KEY "Question" "default" → typed input; Enter = default; "0" = back (returns 1)
 ask() {
-  local __v="$1" __q="$2" __def="${3:-}" __a
-  if [[ -n "$__def" ]]; then read -r -p "  $__q [$__def]: " __a || true; __a="${__a:-$__def}"
-  else read -r -p "  $__q: " __a || true; fi
+  local __v="$1" __key="$2" __q="$3" __def="${4:-}" __a
+  if [[ -n "$__key" ]] && __a="$(answer "$__key")"; then printf -v "$__v" '%s' "$__a"; return 0; fi
+  if [[ -n "$__def" ]]; then read -r -p "  $__q (0 = back) [$__def]: " __a || __a=0; __a="${__a:-$__def}"
+  else read -r -p "  $__q (0 = back): " __a || __a=0; fi
   __a="${__a#"${__a%%[![:space:]]*}"}"; __a="${__a%"${__a##*[![:space:]]}"}"
+  [[ "$__a" == 0 ]] && return 1
   printf -v "$__v" '%s' "$__a"
 }
-# ask_yn "Question" [Y|N default]  → 0 for yes
-ask_yn() {
-  local q="$1" def="${2:-N}" a hint="[y/N]"
-  [[ "$def" == "Y" ]] && hint="[Y/n]"
-  read -r -p "  $q $hint: " a || true
-  a="${a:-$def}"; [[ "$a" =~ ^[Yy] ]]
-}
-# ask_secret VAR "Question"  (asks twice; empty = auto-generate)
+# ask_secret VAR KEY "Question" → asked twice; Enter = generate (shown once, never stored)
 ask_secret() {
-  local __v="$1" __q="$2" __a __b
+  local __v="$1" __key="$2" __q="$3" __a __b
+  if [[ -n "$__key" ]] && __a="$(answer "$__key")" && [[ -n "$__a" ]]; then printf -v "$__v" '%s' "$__a"; return 0; fi
+  if [[ -n "${MS_UNATTENDED:-}" ]]; then
+    __a="$(gen_pass 20)"; info "Generated password: ${C_W}$__a${C_0}  (shown once — save it now)"
+    printf -v "$__v" '%s' "$__a"; return 0
+  fi
   while true; do
     read -r -s -p "  $__q (Enter = generate): " __a || true; echo
-    if [[ -z "$__a" ]]; then __a="$(gen_pass 20)"; info "Generated: ${C_W}$__a${C_0}  (save it now)"; break; fi
+    if [[ -z "$__a" ]]; then __a="$(gen_pass 20)"; info "Generated: ${C_W}$__a${C_0}  (shown once, not stored — save it now)"; break; fi
     if (( ${#__a} < 10 )); then warn "Use at least 10 characters."; continue; fi
     read -r -s -p "  Repeat: " __b || true; echo
     [[ "$__a" == "$__b" ]] && break; warn "Passwords don't match."
@@ -105,7 +163,7 @@ ask_secret() {
 # confirm_name "thing" → user must type it exactly
 confirm_name() {
   local want="$1" a
-  read -r -p "  Type ${C_BOLD}$want${C_0} to confirm: " a || true
+  read -r -p "  Type ${C_BOLD}$want${C_0} to confirm (anything else cancels): " a || true
   [[ "$a" == "$want" ]] || { warn "Not confirmed, nothing changed."; return 1; }
 }
 
@@ -115,7 +173,9 @@ valid_domain() { [[ "$1" =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-
 valid_email()  { [[ "$1" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; }
 valid_port()   { [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
 valid_user()   { [[ "$1" =~ ^[a-zA-Z0-9._-]{2,64}$ ]]; }
+valid_ipv4()   { [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] && (( BASH_REMATCH[1]<256 && BASH_REMATCH[2]<256 && BASH_REMATCH[3]<256 && BASH_REMATCH[4]<256 )); }
 valid_ipcidr() { [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ || "$1" =~ ^[0-9a-fA-F:]+(/[0-9]{1,3})?$ ]]; }
+is_private_ipv4() { [[ "$1" =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|127\.) ]]; }
 
 # ---- state & gates ------------------------------------------------------------
 ms_init_dirs() {
@@ -138,43 +198,35 @@ gate_ok()    { [[ -f "$MS_GATES/$1" ]]; }
 gate_pass()  { date '+%F %T' >"$MS_GATES/$1"; printf '\n  %s%s ✔ GATE PASSED %s %s\n' "$C_G" "$C_BOLD" "$C_0" "${STAGE_TITLE[$1]:-$1}"; log "GATE  PASS $1"; }
 gate_fail()  { printf '\n  %s%s ✖ GATE FAILED %s %s\n' "$C_R" "$C_BOLD" "$C_0" "${STAGE_TITLE[$1]:-$1}"; [[ -n "${2:-}" ]] && printf '    %sReason:%s %s\n' "$C_Y" "$C_0" "$2"; log "GATE  FAIL $1 ${2:-}"; }
 gate_clear() { rm -f "$MS_GATES/$1"; log "GATE  CLEAR $1"; }
-is_skipped() { [[ "$(state_get "SKIP_$1")" == "1" ]]; }
-
-# missing_deps stage → prints the stages that are not yet passed
-missing_deps() {
-  local s="$1" d out=()
-  for d in ${STAGE_DEPS[$s]}; do gate_ok "$d" || out+=("${STAGE_TITLE[$d]}"); done
-  # every core stage before an app must also be done
-  printf '%s' "${out[*]:-}"
-}
-is_unlocked() { [[ -z "$(missing_deps "$1")" ]]; }
-
 backup_file() {
   local f="$1"; [[ -e "$f" ]] || return 0
   mkdir -p "$MS_BACKUP"
   cp -a "$f" "$MS_BACKUP/$(basename "$f").$(date +%Y%m%d-%H%M%S)"
 }
 
+# ---- guided install steps (remembered so an interrupted install can resume) --
+STEP_COMP=""; STEP_TOTAL=0
+step() {   # step N "name"
+  printf '\n  %sStep %s/%s · %s%s\n' "$C_BOLD" "$1" "$STEP_TOTAL" "$2" "$C_0"
+  state_set INSTALLING "$STEP_COMP:$1:$2"
+}
+steps_begin() { STEP_COMP="$1"; STEP_TOTAL="$2"; state_set INSTALLING "$1:0:start"; }
+steps_end()   { state_del INSTALLING; STEP_COMP=""; }
+
 # ---- system facts -------------------------------------------------------------
 os_id()      { . /etc/os-release 2>/dev/null; echo "${ID:-unknown}"; }
 os_version() { . /etc/os-release 2>/dev/null; echo "${VERSION_ID:-0}"; }
 os_codename(){ . /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}"; }
 
-public_ip() {
-  local ip c
-  ip="$(state_get PUBLIC_IP)"; [[ -n "$ip" && "${1:-}" != "--refresh" ]] && { echo "$ip"; return; }
-  for c in "https://api.ipify.org" "https://ifconfig.me/ip" "https://icanhazip.com"; do
-    ip="$(curl -4 -fsS --max-time 6 "$c" 2>/dev/null | tr -d '[:space:]')"
-    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && break; ip=""
-  done
-  [[ -z "$ip" ]] && ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
-  echo "$ip"
-}
+# local_ipv4 → the server's own outgoing IPv4, read from the routing table
+# (privacy: no outside "what is my IP" service is ever contacted)
+local_ipv4() { ip -4 route get 192.0.2.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}'; }
+public_ip() { state_get PUBLIC_IP; }
 
-# resolve_a domain → first IPv4 address
+# resolve_a domain → first IPv4 address, via the server's own resolver
 resolve_a() {
-  local d="$1" r
-  if command -v dig >/dev/null 2>&1; then r="$(dig +short A "$d" @1.1.1.1 2>/dev/null | grep -E '^[0-9.]+$' | head -n1)"; fi
+  local d="$1" r=""
+  command -v dig >/dev/null 2>&1 && r="$(dig +short A "$d" 2>/dev/null | grep -E '^[0-9.]+$' | head -n1)"
   [[ -z "$r" ]] && r="$(getent ahostsv4 "$d" 2>/dev/null | awk 'NR==1{print $1}')"
   echo "$r"
 }
@@ -192,19 +244,24 @@ port_busy() {
   ss "$flag" "sport = :$p" 2>/dev/null | grep -q .
 }
 
-# port_owner port proto → which ms component claimed it (from state)
+# port claims: PORT_<comp>="10000/udp 8000/tcp"  (who uses which port)
 port_owner() {
   local p="$1" proto="$2"
   grep -E "^PORT_[a-z]+=.*\b$p/$proto\b" "$MS_STATE" 2>/dev/null | head -n1 | sed -E 's/^PORT_([a-z]+)=.*/\1/'
 }
 port_claim()   { local c="$1"; shift; state_set "PORT_$c" "$*"; }
 port_release() { state_del "PORT_$1"; }
+# port_used_by_other comp port proto → 0 if another component still claims it
+port_used_by_other() {
+  local comp="$1" p="$2" proto="$3"
+  grep -E "^PORT_[a-z]+=.*\b$p/$proto\b" "$MS_STATE" 2>/dev/null | grep -vqE "^PORT_$comp=" || return 1
+}
 
 # check_port_free comp port proto → refuses ports used by others
 check_port_free() {
   local comp="$1" p="$2" proto="$3" owner
   owner="$(port_owner "$p" "$proto")"
-  if [[ -n "$owner" && "$owner" != "$comp" ]]; then err "Port $p/$proto is already claimed by $owner."; return 1; fi
+  if [[ -n "$owner" && "$owner" != "$comp" ]]; then err "Port $p/$proto is already used by ${STAGE_TITLE[$owner]:-$owner}."; return 1; fi
   if port_busy "$p" "$proto" && [[ "$owner" != "$comp" ]]; then
     err "Port $p/$proto is already in use on this server:"; ss -lnp "sport = :$p" 2>/dev/null | sed 's/^/    /' | head -n5
     return 1
@@ -212,13 +269,14 @@ check_port_free() {
   return 0
 }
 
-# ask_port VAR comp "label" default proto
+# ask_port VAR comp KEY "label" default proto → returns 1 on "0 = back"
 ask_port() {
-  local __v="$1" __comp="$2" __label="$3" __def="$4" __proto="$5" __p
+  local __v="$1" __comp="$2" __key="$3" __label="$4" __def="$5" __proto="$6" __p
   while true; do
-    ask __p "$__label port ($__proto)" "$__def"
-    valid_port "$__p" || { warn "Not a valid port."; continue; }
+    ask __p "$__key" "$__label port ($__proto)" "$__def" || return 1
+    valid_port "$__p" || { warn "Not a valid port."; [[ -n "${MS_UNATTENDED:-}" ]] && return 1; continue; }
     check_port_free "$__comp" "$__p" "$__proto" && break
+    [[ -n "${MS_UNATTENDED:-}" ]] && return 1
     warn "Choose a different port."
   done
   printf -v "$__v" '%s' "$__p"
@@ -227,11 +285,10 @@ ask_port() {
 has_ipv6()   { [[ -s /proc/net/if_inet6 ]]; }
 docker_ok()  { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; }
 compose()    { local comp="$1"; shift; ( cd "$MS_OPT/$comp" && docker compose -p "ms-$comp" "$@" ); }
-# running containers of a compose project
 ctr_running() { docker ps --filter "label=com.docker.compose.project=ms-$1" --filter status=running -q 2>/dev/null | wc -l; }
 ctr_total()   { docker ps -a --filter "label=com.docker.compose.project=ms-$1" -q 2>/dev/null | wc -l; }
 
-# http_code domain [path] → status code via local nginx
+# http_code domain [path] → status code via local nginx (never via a proxy)
 http_code() {
   curl -s --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 15 --resolve "$1:443:127.0.0.1" "https://$1${2:-/}" 2>/dev/null
 }
@@ -260,12 +317,90 @@ retry() {
   local n="$1" i=1; shift
   until "$@"; do
     (( i >= n )) && return 1
-    log "RETRY $i/$n in $((i*20))s: $*"; sleep $((i*20)); i=$((i+1))
+    log "RETRY $i/$n in $((i*20))s"; sleep $((i*20)); i=$((i+1))
   done
 }
 
 apt_install() {
   DEBIAN_FRONTEND=noninteractive apt-get install -y -q -o Dpkg::Options::=--force-confold "$@"
+}
+
+# alert "text" → local alert (dashboard + SSH login message); nothing leaves the server
+alert() { mkdir -p "$MS_ETC"; printf '%s %s\n' "$(_ts)" "$*" >>"$MS_ALERTS"; log "ALERT $*"; }
+alerts_count() { [[ -s "$MS_ALERTS" ]] && wc -l <"$MS_ALERTS" || echo 0; }
+
+# =============================================================================
+#  SESSION — survive SSH disconnects, one copy at a time, resume after interruption
+# =============================================================================
+MS_SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]:-$0}" 2>/dev/null || echo "$0")"
+
+# ensure_tmux → installs tmux quietly if missing (needed to survive disconnects)
+ensure_tmux() {
+  command -v tmux >/dev/null 2>&1 && return 0
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q tmux >>"$MS_LOG" 2>&1 \
+    || { apt-get update -q >>"$MS_LOG" 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -q tmux >>"$MS_LOG" 2>&1; }
+  command -v tmux >/dev/null 2>&1
+}
+
+# already_running_menu → shown when another copy is running
+already_running_menu() {
+  local what c; what="$(cat "$MS_ETC/running" 2>/dev/null)"
+  title "master_script is already running"
+  echo "  ${what:-another copy is running}"
+  echo
+  echo "    1) Open it (reattach to the same screen) $STAR"
+  echo "    2) Watch its log live (Ctrl+C to stop)"
+  echo "    0) Exit"
+  choose c 2
+  case "$c" in
+    1) if tmux has-session -t "$MS_TMUX" 2>/dev/null; then exec tmux attach -t "$MS_TMUX"
+       else warn "It isn't running inside tmux (started with MS_NO_TMUX=1); wait for it to finish."; fi ;;
+    2) tail -n 20 -F "$MS_LOG" ;;
+  esac
+  exit 0
+}
+
+# enter_tmux "$@" → re-runs this script inside tmux session "master_script"
+enter_tmux() {
+  [[ -n "${TMUX:-}" || -n "${MS_NO_TMUX:-}" || -n "${MS_UNATTENDED:-}" ]] && return 0
+  [[ -t 0 && -t 1 ]] || return 0
+  ensure_tmux || { warn "tmux could not be installed — a lost SSH connection will stop the script."; return 0; }
+  if tmux has-session -t "$MS_TMUX" 2>/dev/null; then already_running_menu; fi
+  local args; args="$(printf '%q ' "$@")"
+  exec tmux new-session -s "$MS_TMUX" "MS_IN_TMUX=1 bash $(printf '%q' "$MS_SCRIPT_PATH") $args; echo; echo 'master_script ended.'; sleep 1"
+}
+
+# take_lock → one copy at a time; the kernel releases the lock on exit/crash/reboot
+take_lock() {
+  exec 9>"$MS_LOCK" || return 0
+  if ! flock -n 9; then already_running_menu; fi
+  printf 'started %s · %s\n' "$(date '+%F %H:%M')" "${1:-menu}" >"$MS_ETC/running"
+}
+running_note() { printf 'started %s · %s\n' "$(date '+%F %H:%M')" "$1" >"$MS_ETC/running" 2>/dev/null || true; }
+
+# repair_apt → finishes an interrupted dpkg run (only if no apt/dpkg is running)
+repair_apt() {
+  [[ -n "$(ls -A /var/lib/dpkg/updates 2>/dev/null)" ]] || return 0
+  pgrep -x 'apt|apt-get|dpkg|unattended-upgr' >/dev/null 2>&1 && return 0
+  warn "A previous package installation was interrupted — repairing it."
+  run "Repairing package database" dpkg --configure -a || true
+}
+
+# resume_check → offers to resume or roll back an interrupted install
+resume_check() {
+  local inst comp n name c
+  inst="$(state_get INSTALLING)"; [[ -z "$inst" ]] && return 0
+  IFS=: read -r comp n name <<<"$inst"
+  [[ " ${APPS[*]} " == *" $comp "* ]] || { state_del INSTALLING; return 0; }
+  title "An install was interrupted"
+  echo "  ${STAGE_TITLE[$comp]} install stopped at step ${n:-0} (${name:-start})."
+  echo
+  PICK_ZERO="Back (decide later)"
+  pick c "" "What now?" "Resume / retry the install $STAR" "Roll back the partial install"
+  case "$c" in
+    1) run_stage "$comp"; pause ;;
+    2) rollback_comp "$comp"; state_del INSTALLING; pause ;;
+  esac
 }
 
 # =============================================================================
@@ -288,25 +423,61 @@ ufw_route_open() {
   ufw route allow proto "$proto" from any to any port "$port" comment "ms:$comp" >>"$MS_LOG" 2>&1
 }
 
-# ufw_rule_numbers tag → rule numbers carrying "# ms:tag", highest first
-ufw_rule_numbers() {
-  ufw status numbered 2>/dev/null \
-    | grep -E "# ms:$1[[:space:]]*\$" \
-    | sed -nE 's/^\[ *([0-9]+)\].*/\1/p' | sort -rn
+# ufw_specs tag → the rules of one component, as "ufw show added" prints them
+# (works whether UFW is active or not)
+ufw_specs() {
+  command -v ufw >/dev/null 2>&1 || return 0
+  ufw show added 2>/dev/null | grep -E "^ufw .* comment 'ms:$1'\$"
 }
-# ufw_close comp → deletes every rule of that component (v4 + v6)
+# ufw_delete_spec "ufw allow 80/tcp comment 'ms:web'" → removes exactly that rule
+ufw_delete_spec() {
+  local spec="${1#ufw }"; spec="${spec% comment *}"
+  local -a words; read -r -a words <<<"$spec"
+  if [[ "${words[0]}" == route ]]; then ufw route delete "${words[@]:1}" >>"$MS_LOG" 2>&1
+  else ufw delete "${words[@]}" >>"$MS_LOG" 2>&1; fi
+}
+# ufw_close comp → deletes every rule of that component (v4 + v6, in + route)
 ufw_close() {
-  local comp="$1" n count=0
-  while true; do
-    n="$(ufw_rule_numbers "$comp" | head -n1)"
-    [[ -z "$n" ]] && break
-    ufw --force delete "$n" >>"$MS_LOG" 2>&1 || break
-    count=$((count+1)); (( count > 100 )) && break
-  done
+  local comp="$1" line count=0
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    ufw_delete_spec "$line" && count=$((count+1))
+  done < <(ufw_specs "$comp")
   (( count > 0 )) && ok "Removed $count firewall rule(s) tagged ms:$comp"
   return 0
 }
-ufw_has() { [[ -n "$(ufw_rule_numbers "$1")" ]]; }
+ufw_has() { [[ -n "$(ufw_specs "$1")" ]]; }
+
+# spec_port "ufw allow 10000/udp comment …" → "10000/udp" (empty if no single port)
+spec_port() {
+  local s="$1"
+  if [[ "$s" =~ (allow|deny|limit)\ ([0-9]+)/(tcp|udp)( |$) ]]; then echo "${BASH_REMATCH[2]}/${BASH_REMATCH[3]}"
+  elif [[ "$s" =~ port\ ([0-9]+)\ proto\ (tcp|udp) ]]; then echo "${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"; fi
+}
+# ufw_close_owned comp → removes the component's rules, but KEEPS a rule whose
+# port another installed component still claims; prints what it did
+ufw_close_owned() {
+  local comp="$1" line pp kept=0 removed=0
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    pp="$(spec_port "$line")"
+    if [[ -n "$pp" ]] && port_used_by_other "$comp" "${pp%/*}" "${pp#*/}"; then
+      info "Firewall: kept ${pp} — still used by $(grep -E "^PORT_[a-z]+=.*\b${pp%/*}/${pp#*/}\b" "$MS_STATE" | grep -v "^PORT_$comp=" | sed -E 's/^PORT_([a-z]+)=.*/\1/' | head -n1)"
+      kept=$((kept+1)); continue
+    fi
+    ufw_delete_spec "$line" && removed=$((removed+1))
+  done < <(ufw_specs "$comp")
+  (( removed > 0 )) && ok "Firewall: removed $removed rule(s) of ms:$comp"
+  return 0
+}
+# web_apps_installed → how many web components (Jitsi/ownCloud) are installed
+web_apps_installed() { local n=0 a; for a in "${WEB_APPS[@]}"; do app_installed "$a" && n=$((n+1)); done; echo "$n"; }
+# web_ports_release → closes 80/443 when no web component is left
+web_ports_release() {
+  (( $(web_apps_installed) > 0 )) && { info "Firewall: kept 80/443 — still used by another web component"; return 0; }
+  ufw_close web >/dev/null; port_release web
+  ok "Firewall: closed 80/443 (no web component left; Nginx stays installed and idle)"
+}
 
 # ---- Docker/UFW leak fix (rules in /etc/ufw/after.rules) ----------------------
 DOCKER_UFW_BEGIN="# BEGIN MS-UFW-DOCKER"
@@ -367,6 +538,13 @@ vpn_forwarding_sync() {
 # =============================================================================
 F2B_DIR="/etc/fail2ban/jail.d"
 f2b_jails() { fail2ban-client status 2>/dev/null | sed -n 's/.*Jail list:[[:space:]]*//p' | tr ',' '\n' | sed 's/^ *//;/^$/d'; }
+ensure_fail2ban() {
+  command -v fail2ban-client >/dev/null 2>&1 && return 0
+  run "Installing fail2ban" apt_install fail2ban python3-systemd || return 1
+  f2b_write_base; [[ -f /etc/nginx/sites-available/ms-00-default.conf ]] && f2b_write_web
+  app_installed owncloud && f2b_write_owncloud
+  systemctl enable fail2ban >>"$MS_LOG" 2>&1; systemctl restart fail2ban >>"$MS_LOG" 2>&1
+}
 f2b_reload() { fail2ban-client -t >>"$MS_LOG" 2>&1 && systemctl reload-or-restart fail2ban >>"$MS_LOG" 2>&1; }
 
 f2b_write_base() {
@@ -384,6 +562,8 @@ maxretry = $mr
 banaction = ufw
 banaction_allports = ufw
 EOF
+  # privacy: keep ban history only 3 days
+  printf '# managed by master_script\n[Definition]\ndbpurgeage = 3d\n' >/etc/fail2ban/fail2ban.d/ms-privacy.local
   cat >"$F2B_DIR/ms-ssh.conf" <<EOF
 # managed by master_script — component: ssh
 [sshd]
@@ -427,6 +607,31 @@ EOF
 # =============================================================================
 #  Nginx + certificate helpers
 # =============================================================================
+# ownCloud failed logins → ban (ownCloud logs the real client IP via trusted proxy)
+f2b_write_owncloud() {
+  local logf
+  logf="$(docker volume inspect ms-owncloud_files -f '{{.Mountpoint}}' 2>/dev/null)/files/owncloud.log"
+  # the jail needs the file to exist; create it as the ownCloud user if ownCloud hasn't logged yet
+  [[ -f "$logf" ]] || compose owncloud exec -T -u www-data owncloud touch /mnt/data/files/owncloud.log >>"$MS_LOG" 2>&1 || true
+  cat >/etc/fail2ban/filter.d/ms-owncloud.conf <<'EOF'
+# managed by master_script
+[Definition]
+failregex = ^.*\"remoteAddr\":\"<HOST>\".*Login failed.*$
+            ^.*Login failed.*\"remoteAddr\":\"<HOST>\".*$
+datepattern = ,?\s*"time"\s*:\s*"%%Y-%%m-%%dT%%H:%%M:%%S(%%z)?"
+EOF
+  cat >"$F2B_DIR/ms-owncloud.conf" <<EOF
+# managed by master_script — component: owncloud
+[owncloud]
+enabled  = true
+backend  = auto
+port     = http,https
+filter   = ms-owncloud
+logpath  = $logf
+maxretry = 5
+EOF
+}
+
 nginx_reload() {
   if nginx -t >>"$MS_LOG" 2>&1; then systemctl reload nginx >>"$MS_LOG" 2>&1; return $?; fi
   err "nginx -t failed — configuration NOT reloaded. Check: nginx -t"; return 1
@@ -434,17 +639,28 @@ nginx_reload() {
 
 # ensure_cert domain → issues/keeps a Let's Encrypt cert (webroot)
 ensure_cert() {
-  local d="$1" email ip a
+  local d="$1" email ip a c
   email="$(state_get LE_EMAIL)"
-  if [[ -f "/etc/letsencrypt/live/$d/fullchain.pem" ]]; then ok "Certificate for $d already present ($(cert_days_left "$d") days left)"; return 0; fi
-  ip="$(public_ip)"; a="$(resolve_a "$d")"
-  if [[ "$a" != "$ip" ]]; then
-    err "DNS for $d points to '${a:-nothing}', but this server is $ip."
-    echo "    Create an A record:  $d  →  $ip   then wait a few minutes."
-    if ! ask_yn "Try anyway (e.g. this server is behind NAT)?" N; then return 1; fi
-  else
-    ok "DNS: $d → $a"
+  if [[ -z "$email" ]]; then
+    info "Let's Encrypt asks for an e-mail address (asked once; any address works)."
+    while true; do
+      ask email LE_EMAIL "E-mail for Let's Encrypt" "test@test.com" || return 1
+      valid_email "$email" && break; warn "Invalid e-mail."
+    done
+    state_set LE_EMAIL "$email"
   fi
+  if [[ -f "/etc/letsencrypt/live/$d/fullchain.pem" ]]; then ok "Certificate for $d already present ($(cert_days_left "$d") days left)"; return 0; fi
+  ip="$(public_ip)"
+  while true; do
+    a="$(resolve_a "$d")"
+    [[ "$a" == "$ip" ]] && { ok "DNS: $d → $a"; break; }
+    err "DNS for $d points to '${a:-nothing}', but this server is $ip."
+    echo "    Create an A record:  $d  →  $ip   (changes can take a few minutes)"
+    [[ -n "${MS_UNATTENDED:-}" ]] && return 1
+    PICK_ZERO="Back"
+    pick c "" "What now?" "Check again $STAR" "Continue anyway (server behind NAT / DNS proxy)"
+    case "$c" in 1) sleep 2; continue ;; 2) break ;; *) return 1 ;; esac
+  done
   run "Requesting Let's Encrypt certificate for $d" \
     certbot certonly --webroot -w "$MS_ACME_ROOT" -d "$d" --non-interactive --agree-tos \
       -m "$email" --cert-name "$d" --deploy-hook "systemctl reload nginx" || return 1
@@ -471,7 +687,7 @@ server {
     include /etc/nginx/snippets/ms-ssl.conf;
     include /etc/nginx/snippets/ms-security-headers.conf;
     client_max_body_size $body;
-    access_log /var/log/nginx/ms-$comp.access.log;
+    access_log off;   # privacy: no visitor log
     error_log  /var/log/nginx/ms-$comp.error.log;
 
     location / {
@@ -507,106 +723,100 @@ cert_remove() {
 }
 
 # ask_domain VAR comp "label" suggestion
-ask_domain() {
-  local __v="$1" __comp="$2" __label="$3" __def="$4" __d __other
+ask_domain() {   # ask_domain VAR comp KEY "label" default → returns 1 on back
+  local __v="$1" __comp="$2" __key="$3" __label="$4" __def="$5" __d __other
   while true; do
-    ask __d "$__label domain (FQDN)" "$__def"
-    valid_domain "$__d" || { warn "That doesn't look like a domain name."; continue; }
+    ask __d "$__key" "$__label domain (FQDN, e.g. ${__def:-sub.example.com})" "$__def" || return 1
+    valid_domain "$__d" || { warn "That doesn't look like a domain name."; [[ -n "${MS_UNATTENDED:-}" ]] && return 1; continue; }
     __other="$(grep -E "^DOMAIN_[a-z]+=$__d\$" "$MS_STATE" | grep -v "^DOMAIN_$__comp=" | head -n1 | sed -E 's/^DOMAIN_([a-z]+)=.*/\1/')"
-    [[ -n "$__other" ]] && { warn "$__d is already used by $__other. Each service needs its own subdomain."; continue; }
+    [[ -n "$__other" ]] && { warn "$__d is already used by $__other. Each service needs its own subdomain."; [[ -n "${MS_UNATTENDED:-}" ]] && return 1; continue; }
     break
   done
   printf -v "$__v" '%s' "$__d"
 }
-suggest_domain() {  # suggest_domain prefix
-  local base; base="$(state_get BASE_DOMAIN)"; [[ -n "$base" ]] && echo "$1.$base"
+suggest_domain() {  # suggest_domain prefix → prefix.<domain used by another component>
+  local base d c; base="$(state_get BASE_DOMAIN)"
+  if [[ -z "$base" ]]; then for c in jitsi owncloud wireguard; do d="$(state_get "DOMAIN_$c")"; [[ -n "$d" ]] && { base="${d#*.}"; break; }; done; fi
+  [[ -n "$base" ]] && echo "$1.$base"
 }
 
 # =============================================================================
-#  STAGE 0 — Pre-flight
+#  PRIVACY — short log retention (3 days), no visitor access logs
 # =============================================================================
-stage_preflight() {
-  title "Stage 0 · Pre-flight checks"
-  local fail=0 v mem cpu disk ip a
-
-  # OS
+privacy_apply() {
+  cat >/etc/logrotate.d/ms-privacy <<EOF
+# managed by master_script — keep logs 3 days
+$MS_LOG {
+    daily
+    rotate 3
+    missingok
+    notifempty
+    compress
+    create 0600 root root
+}
+EOF
+  # Nginx logs are rotated by Ubuntu's own file: make it daily, keep 3
+  if [[ -f /etc/logrotate.d/nginx ]]; then
+    backup_file /etc/logrotate.d/nginx
+    sed -i -E 's/^([[:space:]]*)(weekly|monthly)$/\1daily/; s/^([[:space:]]*)rotate [0-9]+/\1rotate 3/' /etc/logrotate.d/nginx
+  fi
+  mkdir -p /etc/systemd/journald.conf.d
+  printf '# managed by master_script — privacy\n[Journal]\nMaxRetentionSec=3day\n' >/etc/systemd/journald.conf.d/ms-privacy.conf
+  systemctl restart systemd-journald >>"$MS_LOG" 2>&1 || true
+}
+# =============================================================================
+#  SHARED PARTS — installed automatically by whichever component needs them
+# =============================================================================
+PREFLIGHT_DONE=0
+# preflight → quick checks before any install (once per run); installs basic tools
+preflight() {
+  (( PREFLIGHT_DONE )) && return 0
+  local v mem disk ip a
   v="$(os_version)"
-  if [[ "$(os_id)" != "ubuntu" ]]; then err "Not Ubuntu ($(os_id)). This script supports Ubuntu Server 24.04 and 26.04 only."; fail=1
-  elif [[ "$v" == "24.04" || "$v" == "26.04" ]]; then ok "Ubuntu $v LTS"
-  elif [[ "${v%%.*}" -ge 24 && "${v%%.*}" -le 26 ]]; then warn "Ubuntu $v is not an LTS release; supported targets are 24.04 and 26.04."; ask_yn "Continue anyway?" N || fail=1
-  else err "Ubuntu $v is not supported (24.04 or 26.04 required)."; fail=1; fi
-
-  # Resources
-  mem=$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1024 ))
-  cpu=$(nproc)
+  if [[ "$(os_id)" != ubuntu ]]; then err "Not Ubuntu ($(os_id)). Supported: Ubuntu Server 24.04 / 26.04."; return 1; fi
+  if [[ "$v" != 24.04 && "$v" != 26.04 ]]; then
+    warn "Ubuntu $v is not a tested target (24.04 / 26.04)."; yn OS_ANYWAY "Continue anyway?" no || return 1
+  fi
   disk=$(df -BG --output=avail / | tail -n1 | tr -dc '0-9')
-  if (( mem < 1800 )); then err "RAM ${mem} MB — at least 2 GB is required."; fail=1
-  elif (( mem < 3800 )); then warn "RAM ${mem} MB — Jitsi + ownCloud together need 4 GB+ (8 GB recommended)."; ask_yn "Accept and continue?" N || fail=1
-  else ok "RAM ${mem} MB"; fi
-  if (( cpu < 2 )); then warn "$cpu vCPU — 2+ recommended for video meetings."; else ok "$cpu vCPU"; fi
-  if (( disk < 10 )); then err "Only ${disk} GB free on / — 10 GB minimum."; fail=1
-  elif (( disk < 30 )); then warn "${disk} GB free on / — 40 GB+ recommended if ownCloud stores files here."
-  else ok "${disk} GB free on /"; fi
+  (( disk < 10 )) && { err "Only ${disk} GB free on / (10 GB minimum)."; return 1; }
+  mem=$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1024 ))
+  (( mem < 3800 )) && warn "RAM ${mem} MB: Jitsi + ownCloud together need 4 GB+ (8 GB recommended)."
 
-  (( fail )) && { gate_fail preflight "System requirements not met."; return 1; }
+  run "Refreshing package lists" apt-get update -q || { err "apt-get update failed (network or mirror problem)."; return 1; }
+  run "Installing basic tools" apt_install curl ca-certificates dnsutils iproute2 openssl jq git gnupg tar ufw tmux age qrencode \
+    || { err "Could not install basic tools."; return 1; }
 
-  # Basic tools
-  run "Refreshing package lists" apt-get update -q || { gate_fail preflight "apt-get update failed (network or mirror problem)."; return 1; }
-  run "Installing basic tools (curl, dig, openssl, jq, git)" apt_install curl ca-certificates dnsutils iproute2 openssl jq git gnupg tar || { gate_fail preflight "Could not install basic tools."; return 1; }
-
-  # Internet
-  for a in https://download.docker.com https://api.github.com https://raw.githubusercontent.com https://acme-v02.api.letsencrypt.org/directory; do
-    if curl -fsS -o /dev/null --max-time 10 "$a"; then ok "Reachable: $a"; else err "Cannot reach $a"; fail=1; fi
-  done
-
-  # Public IP
-  ip="$(public_ip --refresh)"
-  if [[ -z "$ip" ]]; then err "Could not detect the public IPv4 address."; fail=1
-  else
-    info "Detected public IPv4: ${C_W}$ip${C_0}"
-    ask a "Public IPv4 of this server" "$ip"
-    if [[ "$a" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then state_set PUBLIC_IP "$a"; ok "Public IP set to $a"; else err "Invalid IP."; fail=1; fi
+  if [[ -z "$(state_get PUBLIC_IP)" ]]; then
+    ip="$(local_ipv4)"
+    if is_private_ipv4 "$ip"; then
+      warn "This server's own address is private ($ip): it is behind NAT."
+      echo "    Type the PUBLIC IPv4 that clients reach (from your provider's panel)."
+      ip=""
+    else
+      info "This server's IPv4 (read locally, no outside service asked): ${C_W}$ip${C_0}"
+    fi
+    while true; do
+      ask a PUBLIC_IP "Public IPv4 of this server" "$ip" || return 1
+      valid_ipv4 "$a" && break; warn "Enter an IPv4 address like 203.0.113.10."
+      [[ -n "${MS_UNATTENDED:-}" ]] && return 1
+    done
+    state_set PUBLIC_IP "$a"
   fi
-
-  # Time sync
-  if [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" == "yes" ]]; then ok "Clock is synchronised (NTP)"
-  else
-    warn "Clock not synchronised — enabling NTP (needed for certificates and 2FA)."
-    timedatectl set-ntp true >>"$MS_LOG" 2>&1 || true
-  fi
-
-  # Ports 80/443
-  for a in 80 443; do
-    if port_busy "$a" tcp && ! ss -ltnpH "sport = :$a" 2>/dev/null | grep -q nginx; then
-      err "Port $a/tcp is used by another program:"; ss -ltnp "sport = :$a" | sed 's/^/    /'; fail=1
-    else ok "Port $a/tcp is free for the proxy"; fi
-  done
-
-  (( fail )) && { gate_fail preflight "Fix the items marked ✖ and run this stage again."; return 1; }
-  gate_pass preflight
+  [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" == yes ]] || timedatectl set-ntp true >>"$MS_LOG" 2>&1 || true
+  PREFLIGHT_DONE=1
 }
 
-# =============================================================================
-#  STAGE 1 — Base system + Docker
-# =============================================================================
-stage_base() {
-  title "Stage 1 · Base system + Docker"
-  run "Upgrading installed packages" env DEBIAN_FRONTEND=noninteractive apt-get -y -q -o Dpkg::Options::=--force-confold full-upgrade \
-    || { gate_fail base "Package upgrade failed."; return 1; }
-  run "Installing helper packages" apt_install unzip lsb-release ssl-cert python3-systemd \
-    || { gate_fail base "Could not install helper packages."; return 1; }
-
-  if docker_ok && docker compose version >/dev/null 2>&1; then
-    ok "Docker already installed: $(docker --version | cut -d, -f1)"
-  else
+# ensure_docker → installs Docker Engine + Compose if missing (no questions)
+ensure_docker() {
+  if docker_ok && docker compose version >/dev/null 2>&1; then gate_ok base || date '+%F %T' >"$MS_GATES/base"; return 0; fi
+  info "Installing Docker (needed by this component)…"
+  if ! command -v docker >/dev/null 2>&1; then
     local cn repo_cn; cn="$(os_codename)"; repo_cn="$cn"
     if ! curl -fsI --max-time 10 "https://download.docker.com/linux/ubuntu/dists/$cn/Release" >/dev/null 2>&1; then
-      warn "Docker has no repository for '$cn' yet — using the 24.04 (noble) repository."
-      repo_cn="noble"
+      warn "Docker has no repository for '$cn' yet; using the 24.04 (noble) repository."; repo_cn="noble"
     fi
     install -m 0755 -d /etc/apt/keyrings
-    run "Adding Docker's signing key" curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc \
-      || { gate_fail base "Could not download Docker's key."; return 1; }
+    run "Adding Docker's signing key" curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc || return 1
     chmod a+r /etc/apt/keyrings/docker.asc
     cat >/etc/apt/sources.list.d/docker.sources <<EOF
 Types: deb
@@ -616,31 +826,24 @@ Components: stable
 Architectures: $(dpkg --print-architecture)
 Signed-By: /etc/apt/keyrings/docker.asc
 EOF
-    run "Refreshing package lists" apt-get update -q || { gate_fail base "apt-get update failed after adding Docker repo."; return 1; }
-    run "Installing Docker Engine + Compose plugin" apt_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
-      || { gate_fail base "Docker installation failed."; return 1; }
+    run "Refreshing package lists" apt-get update -q || return 1
+    run "Installing Docker Engine + Compose plugin" apt_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin || return 1
   fi
-
   if [[ ! -f /etc/docker/daemon.json ]]; then
     mkdir -p /etc/docker
     printf '{\n  "log-driver": "json-file",\n  "log-opts": { "max-size": "10m", "max-file": "3" }\n}\n' >/etc/docker/daemon.json
-    info "Docker log rotation configured (10 MB × 3 per container)."
   fi
-  run "Enabling and starting Docker" systemctl enable --now docker
-  systemctl restart docker >>"$MS_LOG" 2>&1 || true
-
-  # Gate
-  if run "Gate check: docker run hello-world" docker run --rm hello-world && docker compose version >/dev/null 2>&1; then
+  systemctl enable docker >>"$MS_LOG" 2>&1; systemctl restart docker >>"$MS_LOG" 2>&1 || true
+  if run "Checking Docker can run containers" docker run --rm hello-world; then
     docker image rm hello-world >/dev/null 2>&1 || true
-    [[ -f /var/run/reboot-required ]] && warn "A reboot is recommended (kernel/library updates). You can reboot later and re-run this script."
-    gate_pass base
+    date '+%F %T' >"$MS_GATES/base"; ok "Docker is ready."
   else
-    gate_fail base "Docker is installed but cannot run containers."; return 1
+    err "Docker is installed but cannot run containers."; return 1
   fi
 }
 
 # =============================================================================
-#  STAGE 2 — Hardening
+#  SECURITY — UFW, fail2ban, SSH, updates (offered on first run, optional)
 # =============================================================================
 ssh_key_count() {
   local n=0 f
@@ -683,19 +886,21 @@ EOF
   sleep 2
   port_busy "$port" tcp
 }
-# delete one ufw rule: tag + port/proto
+# delete the rules of one tag that open port/proto (any source)
 ufw_close_port() {
-  local tag="$1" port="$2" proto="$3" n
-  while n="$(ufw status numbered | grep -E "\] $port/$proto .*# ms:${tag}[[:space:]]*\$" | sed -nE 's/^\[ *([0-9]+)\].*/\1/p' | head -n1)"; [[ -n "$n" ]]; do
-    ufw --force delete "$n" >>"$MS_LOG" 2>&1 || break
-  done
+  local tag="$1" port="$2" proto="$3" line
+  while IFS= read -r line; do
+    [[ "$line" =~ (allow ${port}/${proto}( |$)|port ${port} proto ${proto}( |$)) ]] && ufw_delete_spec "$line"
+  done < <(ufw_specs "$tag")
+  return 0
 }
 
 harden_ssh() {
   title "SSH hardening"
   local cur new keys ip
   cur="$(ssh_port)"; info "SSH currently listens on port ${C_W}$cur${C_0}"
-  ask_port new ssh "SSH" "$cur" tcp
+  port_claim ssh "$cur/tcp"
+  ask_port new ssh SSH_PORT "SSH" "$cur" tcp || return 1
   state_set SSH_PORT "$new"
   if [[ "$new" != "$cur" ]]; then
     ufw_open ssh "$new" tcp; ok "Firewall: allowed $new/tcp for SSH (old port $cur stays open until you confirm)."
@@ -707,9 +912,9 @@ harden_ssh() {
     state_set SSH_PASSWORD_AUTH yes
   else
     ok "$keys SSH public key(s) found."
-    if ask_yn "Turn OFF password login (key-only)?" Y; then
+    if yn SSH_KEY_ONLY "Turn OFF password login (key-only)?" yes "keys can't be guessed"; then
       echo "    ${C_Y}Open a NEW terminal now and log in with your key (keep this one open).${C_0}"
-      if ask_yn "Did the key login work in the new window?" N; then state_set SSH_PASSWORD_AUTH no
+      if yn SSH_KEY_TESTED "Did the key login work in the new window?" no; then state_set SSH_PASSWORD_AUTH no
       else warn "Keeping password login ON."; state_set SSH_PASSWORD_AUTH yes; fi
     else state_set SSH_PASSWORD_AUTH yes; fi
   fi
@@ -719,13 +924,14 @@ harden_ssh() {
 
   if [[ "$new" != "$cur" ]]; then
     echo "    ${C_Y}Test now in a NEW terminal:  ssh -p $new <user>@$(public_ip)${C_0}"
-    if ask_yn "Did logging in on port $new work?" N; then
-      ufw_close_port ssh "$cur" tcp; ok "Closed old SSH port $cur."
+    if yn SSH_PORT_TESTED "Did logging in on port $new work?" no; then
+      ufw_close_port ssh "$cur" tcp; port_claim ssh "$new/tcp"; ok "Closed old SSH port $cur."
     else
+      port_claim ssh "$cur/tcp $new/tcp"
       warn "Old port $cur stays open. Remove it later in Firewall menu once port $new works."
     fi
   fi
-  f2b_write_base; f2b_reload
+  command -v fail2ban-client >/dev/null && { f2b_write_base; f2b_reload; }
   ip="${SSH_CLIENT%% *}"
   [[ -n "$ip" ]] && info "You're connected from $ip."
   return 0
@@ -739,7 +945,10 @@ APT::Periodic::Unattended-Upgrade "1";
 APT::Periodic::AutocleanInterval "7";
 EOF
   local t
-  ask t "Automatic reboot time when updates need it (HH:MM, empty = never)" ""
+  t=""
+  if yn AUTO_REBOOT "Reboot automatically when an update needs it?" no "you choose when to reboot"; then
+    ask t AUTO_REBOOT_TIME "Reboot time (HH:MM)" "04:00" || t=""
+  fi
   if [[ "$t" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
     printf 'Unattended-Upgrade::Automatic-Reboot "true";\nUnattended-Upgrade::Automatic-Reboot-Time "%s";\n' "$t" >/etc/apt/apt.conf.d/52ms-unattended
     ok "Security updates on; automatic reboot at $t when required."
@@ -751,8 +960,9 @@ EOF
 }
 
 stage_harden() {
-  title "Stage 2 · Hardening"
+  title "Secure this server"
   local sp ip
+  preflight || { gate_fail harden "Basic checks failed."; return 1; }
   run "Installing UFW and fail2ban" apt_install ufw fail2ban python3-systemd || { gate_fail harden "Package install failed."; return 1; }
 
   # UFW — SSH allowed BEFORE enabling
@@ -768,21 +978,25 @@ stage_harden() {
     run "Enabling UFW" ufw --force enable || { gate_fail harden "UFW could not be enabled."; return 1; }
   fi
 
-  if ask_yn "Apply the Docker/UFW leak fix (recommended: containers can't bypass the firewall)?" Y; then
+  if yn DOCKER_FIX "Apply the Docker/UFW leak fix?" yes "containers can't bypass the firewall"; then
     docker_ufw_fix_apply && ok "Docker/UFW leak fix active."; state_set DOCKER_UFW_FIX 1
+    fw_reapply >/dev/null   # components installed before: give their container ports route rules
   else state_set DOCKER_UFW_FIX 0; warn "Docker-published ports will bypass UFW."; fi
 
   # fail2ban
   ip="${SSH_CLIENT%% *}"
-  if [[ -n "$ip" ]] && ask_yn "Whitelist your current IP $ip in fail2ban?" Y; then state_set F2B_IGNORE "$ip"; fi
+  if [[ -n "$ip" ]] && yn F2B_WHITELIST_ME "Whitelist your current IP $ip in fail2ban?" yes "you can't ban yourself"; then state_set F2B_IGNORE "$ip"; fi
   f2b_write_base
+  [[ -f /etc/nginx/sites-available/ms-00-default.conf ]] && f2b_write_web
+  app_installed owncloud && f2b_write_owncloud
   systemctl enable fail2ban >>"$MS_LOG" 2>&1
   run "Starting fail2ban" systemctl restart fail2ban || { gate_fail harden "fail2ban did not start (fail2ban-client -t)."; return 1; }
 
   # SSH + updates
-  if ask_yn "Harden SSH now (port, key-only login, limits)?" Y; then harden_ssh || true; fi
-  if ask_yn "Enable automatic security updates?" Y; then harden_unattended || true; fi
+  if yn SSH_HARDEN "Harden SSH (port, key-only login, limits)?" yes; then harden_ssh || true; fi
+  if yn AUTO_UPDATES "Enable automatic security updates?" yes; then harden_unattended || true; fi
 
+  privacy_apply
   if verify_harden; then gate_pass harden; else gate_fail harden "$VERIFY_MSG"; return 1; fi
 }
 
@@ -798,15 +1012,26 @@ verify_harden() {
 }
 
 # =============================================================================
-#  STAGE 3 — Nginx + certbot
+#  WEB PROXY — Nginx + certbot (shared, installed on demand)
 # =============================================================================
 nginx_supports_http2_directive() {
   local v; v="$(nginx -v 2>&1 | sed -nE 's#.*nginx/([0-9.]+).*#\1#p')"
   [[ -n "$v" ]] && [[ "$(printf '%s\n1.25.1\n' "$v" | sort -V | head -n1)" == "1.25.1" ]]
 }
-stage_proxy() {
-  title "Stage 3 · Nginx + certbot"
-  run "Installing Nginx, certbot and ssl-cert" apt_install nginx certbot ssl-cert || { gate_fail proxy "Package install failed."; return 1; }
+proxy_present() { [[ -f /etc/nginx/sites-available/ms-00-default.conf ]] && command -v nginx >/dev/null 2>&1; }
+ensure_proxy() {   # installs Nginx + certbot if missing (no questions)
+  if proxy_present && systemctl is-active --quiet nginx; then
+    ufw_has web || { ufw_open web 80 tcp; ufw_open web 443 tcp; }   # re-open if closed after the last web app left
+    port_claim web "80/tcp 443/tcp"; return 0
+  fi
+  info "Installing the web proxy (Nginx + certbot, needed by this component)…"
+  local a
+  for a in 80 443; do
+    if port_busy "$a" tcp && ! ss -ltnpH "sport = :$a" 2>/dev/null | grep -q nginx; then
+      err "Port $a/tcp is used by another program:"; ss -ltnp "sport = :$a" | sed 's/^/    /'; return 1
+    fi
+  done
+  run "Installing Nginx, certbot and ssl-cert" apt_install nginx certbot ssl-cert || return 1
   mkdir -p "$MS_ACME_ROOT/.well-known/acme-challenge"
   if [[ -e /etc/nginx/sites-enabled/default ]]; then backup_file /etc/nginx/sites-available/default; rm -f /etc/nginx/sites-enabled/default; fi
 
@@ -850,70 +1075,27 @@ server {
 }
 EOF
   ln -sf /etc/nginx/sites-available/ms-00-default.conf /etc/nginx/sites-enabled/ms-00-default.conf
-  nginx_reload || { gate_fail proxy "nginx -t failed."; return 1; }
+  nginx_reload || return 1
   systemctl enable --now nginx >>"$MS_LOG" 2>&1; systemctl reload nginx >>"$MS_LOG" 2>&1
   systemctl enable --now certbot.timer >>"$MS_LOG" 2>&1 || true
 
   ufw_has web || { ufw_open web 80 tcp; ufw_open web 443 tcp; }
-  port_claim web "80/tcp 443/tcp"
+  port_claim web "80/tcp 443/tcp"; privacy_apply
   ok "Firewall: 80/tcp and 443/tcp allowed (tag ms:web)"
-  f2b_write_web; f2b_reload || warn "fail2ban reload failed — check fail2ban-client -t"
+  if command -v fail2ban-client >/dev/null 2>&1; then f2b_write_web; f2b_reload || warn "fail2ban reload failed (fail2ban-client -t)"; fi
 
-  if verify_proxy; then gate_pass proxy; else gate_fail proxy "$VERIFY_MSG"; return 1; fi
+  if verify_proxy; then date '+%F %T' >"$MS_GATES/proxy"; ok "Web proxy is ready."; else err "$VERIFY_MSG"; return 1; fi
 }
 verify_proxy() {
   systemctl is-active --quiet nginx || { VERIFY_MSG="nginx is not running."; return 1; }
   nginx -t >/dev/null 2>&1 || { VERIFY_MSG="nginx -t reports an error."; return 1; }
   { port_busy 80 tcp && port_busy 443 tcp; } || { VERIFY_MSG="nginx is not listening on 80/443."; return 1; }
-  ufw_has web || { VERIFY_MSG="UFW rules for 80/443 are missing."; return 1; }
+  ufw_has web || { VERIFY_MSG="firewall rules for 80/443 are missing (Security → Firewall → Re-apply)."; return 1; }
   VERIFY_MSG="nginx $(nginx -v 2>&1 | sed -nE 's#.*nginx/([0-9.]+).*#\1#p') · 80/443 open"
 }
 
 # =============================================================================
-#  STAGE 4 — Domains & certificates
-# =============================================================================
-stage_domains() {
-  title "Stage 4 · Domains & certificates"
-  local base email d comp prefix name count=0 bad=0
-  echo "  Each web service gets its own subdomain with an A record → $(public_ip)."
-  echo
-  while true; do ask base "Your main domain (e.g. example.com)" "$(state_get BASE_DOMAIN)"; valid_domain "$base" && break; warn "Invalid domain."; done
-  state_set BASE_DOMAIN "$base"
-  while true; do ask email "E-mail for Let's Encrypt expiry notices" "$(state_get LE_EMAIL)"; valid_email "$email" && break; warn "Invalid e-mail."; done
-  state_set LE_EMAIL "$email"
-
-  for comp in jitsi owncloud wireguard; do
-    case "$comp" in jitsi) prefix=meet; name="Jitsi Meet";; owncloud) prefix=cloud; name="ownCloud";; wireguard) prefix=vpn; name="WireGuard web UI";; esac
-    echo
-    if ask_yn "Will you install ${C_BOLD}$name${C_0}?" Y; then
-      d="$(state_get "DOMAIN_$comp")"
-      ask_domain d "$comp" "$name" "${d:-$prefix.$base}"
-      state_set "DOMAIN_$comp" "$d"
-      if ensure_cert "$d"; then count=$((count+1)); else bad=$((bad+1)); err "No certificate for $d yet."; fi
-    else
-      info "Skipping $name domain."
-    fi
-  done
-
-  if (( bad > 0 )); then gate_fail domains "$bad domain(s) have no certificate. Fix DNS and run this stage again."; return 1; fi
-  (( count == 0 )) && warn "No web domains chosen — only OpenVPN can be installed."
-  gate_pass domains
-}
-verify_domains() {
-  local comp d n=0 min=9999 days
-  for comp in jitsi owncloud wireguard; do
-    d="$(state_get "DOMAIN_$comp")"; [[ -z "$d" ]] && continue
-    days="$(cert_days_left "$d")"; [[ -z "$days" ]] && { VERIFY_MSG="$d has no certificate"; return 1; }
-    n=$((n+1)); (( days < min )) && min=$days
-  done
-  if (( n == 0 )); then VERIFY_MSG="no web domains"; return 0; fi
-  VERIFY_MSG="$n cert(s), nearest expiry in $min days"
-  (( min < 15 )) && return 2
-  return 0
-}
-
-# =============================================================================
-#  helpers shared by app stages
+#  COMPONENT HELPERS
 # =============================================================================
 # set_env file KEY value → replaces "KEY=" or "#KEY=" line, else appends
 set_env() {
@@ -927,23 +1109,36 @@ set_env() {
 }
 get_env() { grep -E "^$2=" "$1" 2>/dev/null | tail -n1 | cut -d= -f2-; }
 
-require_unlocked() {
-  local m; m="$(missing_deps "$1")"
-  [[ -z "$m" ]] && return 0
-  warn "🔒 ${STAGE_TITLE[$1]} is locked — finish first: $m"; return 1
+app_installed() {
+  case "$1" in
+    openvpn)   [[ -f /etc/openvpn/server/server.conf ]] || gate_ok openvpn ;;
+    wireguard) [[ -f /etc/wireguard/params ]] || gate_ok wireguard ;;
+    *)         gate_ok "$1" || [[ -f "$MS_OPT/$1/docker-compose.yml" ]] ;;
+  esac
+}
+legacy_wg_easy() { [[ -f "$MS_OPT/wireguard/docker-compose.yml" ]]; }
+
+# newest upstream tag (used only by the Upgrade check, never by install)
+latest_gh_tag() {
+  git ls-remote --tags --refs "https://github.com/$1.git" 2>/dev/null | awk -F/ '{print $NF}' | grep -E "$2" | sort -V | tail -n1
+}
+latest_oc_tag() {
+  local tok
+  tok="$(curl -fsSL --max-time 15 "https://auth.docker.io/token?service=registry.docker.io&scope=repository:owncloud/server:pull" 2>/dev/null | jq -r .token 2>/dev/null)"
+  [[ -n "$tok" ]] && curl -fsSL --max-time 20 -H "Authorization: Bearer $tok" "https://registry-1.docker.io/v2/owncloud/server/tags/list?n=5000" 2>/dev/null \
+      | jq -r '.tags[]' 2>/dev/null | grep -E '^10\.[0-9]+\.[0-9]+$' | sort -V | tail -n1
 }
 
-latest_gh_tag() {  # latest_gh_tag owner/repo grep-regex
-  local repo="$1" re="$2" t
-  t="$(curl -fsSL --max-time 15 "https://api.github.com/repos/$repo/releases/latest" 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null)"
-  if [[ -z "$t" || ! "$t" =~ $re ]]; then
-    t="$(git ls-remote --tags --refs "https://github.com/$repo.git" 2>/dev/null | awk -F/ '{print $NF}' | grep -E "$re" | sort -V | tail -n1)"
-  fi
-  echo "$t"
+# shared_for comp → steps 1–2 of every web component (checks + Docker + web proxy)
+shared_for() {
+  step 1 "Checks";       preflight     || return 1
+  step 2 "Shared parts"; ensure_docker || { err "Docker could not be installed."; return 1; }
+  ensure_proxy || { err "The web proxy could not be installed."; return 1; }
 }
+show_fw_added() { local out; out="$(ufw_specs "$1")"; [[ -n "$out" ]] && { echo "  Firewall rules added:"; printf '%s\n' "$out" | sed "s/^ufw /    /; s/ comment 'ms:.*'//"; }; return 0; }
 
 # =============================================================================
-#  STAGE 5 — Jitsi Meet (docker-jitsi-meet)
+#  JITSI MEET (docker-jitsi-meet, pinned release)
 # =============================================================================
 JITSI_XMPP_DOMAIN="meet.jitsi"
 jitsi_prosody() { compose jitsi exec -T prosody prosodyctl --config /config/prosody.cfg.lua "$@"; }
@@ -962,31 +1157,42 @@ jitsi_fetch_release() {  # jitsi_fetch_release tag destdir (tarball, falls back 
   fi
   rm -rf "$tmp"
 }
+jitsi_privacy_env() {   # no Gravatar/external requests, no public STUN, no peer-to-peer
+  local env="$1"
+  set_env "$env" ENABLE_THIRD_PARTY_REQUESTS 0
+  set_env "$env" JVB_DISABLE_STUN 1
+  set_env "$env" ENABLE_P2P 0
+}
 
 stage_jitsi() {
-  title "Stage 5 · Jitsi Meet"
-  require_unlocked jitsi || return 1
-  local d tag dir="$MS_OPT/jitsi" env jvb user pass tz
+  title "Install Jitsi Meet"
+  local d jvb user pass guests dir="$MS_OPT/jitsi" env tz
+  steps_begin jitsi 5
+  shared_for jitsi || { gate_fail jitsi "A required part could not be installed (see above)."; return 1; }
 
+  step 3 "Domain & certificate"
+  echo "    Jitsi needs its own subdomain pointing to $(public_ip)."
   d="$(state_get DOMAIN_jitsi)"; [[ -z "$d" ]] && d="$(suggest_domain meet)"
-  ask_domain d jitsi "Jitsi" "$d"; state_set DOMAIN_jitsi "$d"
+  ask_domain d jitsi JITSI_DOMAIN "Jitsi" "$d" || { gate_fail jitsi "Cancelled."; return 1; }
+  state_set DOMAIN_jitsi "$d"
   ensure_cert "$d" || { gate_fail jitsi "No certificate for $d."; return 1; }
+
+  step 4 "Settings"
   jvb="$(state_get JITSI_JVB_PORT)"
-  ask_port jvb jitsi "Jitsi media (JVB)" "${jvb:-10000}" udp
+  ask_port jvb jitsi JITSI_PORT "Jitsi media" "${jvb:-10000}" udp || { gate_fail jitsi "Cancelled."; return 1; }
   check_port_free jitsi 8000 tcp || { gate_fail jitsi "Internal port 127.0.0.1:8000 is taken."; return 1; }
+  user="admin"; ask user JITSI_ADMIN "Host username (hosts start meetings)" "admin" || { gate_fail jitsi "Cancelled."; return 1; }
+  valid_user "$user" || { gate_fail jitsi "Invalid username (letters, digits, . _ -)."; return 1; }
+  ask_secret pass JITSI_PASSWORD "Password for $user"
+  guests=1; yn JITSI_GUESTS "Allow guests to join with the meeting link (no account)?" yes "hosts still need to log in" || guests=0
 
-  tag="$(latest_gh_tag jitsi/docker-jitsi-meet '^stable-[0-9]+(-[0-9]+)?$')"
-  [[ -z "$tag" ]] && { gate_fail jitsi "Could not find the latest stable release on GitHub."; return 1; }
-  info "Latest stable release: ${C_W}$tag${C_0}"
-
-  if [[ -f "$dir/.env" ]]; then
-    warn "An existing Jitsi folder was found ($dir) — keeping its .env and config."
-  else
-    jitsi_fetch_release "$tag" "$dir" || { gate_fail jitsi "Download failed."; return 1; }
+  step 5 "Install"
+  if [[ ! -f "$dir/.env" ]]; then
+    jitsi_fetch_release "$PIN_JITSI" "$dir" || { gate_fail jitsi "Download failed."; return 1; }
     cp "$dir/env.example" "$dir/.env"
     ( cd "$dir" && bash ./gen-passwords.sh ) >>"$MS_LOG" 2>&1 || { gate_fail jitsi "gen-passwords.sh failed."; return 1; }
+    echo "$PIN_JITSI" >"$dir/.ms-release"
   fi
-  echo "$tag" >"$dir/.ms-release"
   env="$dir/.env"
   tz="$(timedatectl show -p Timezone --value 2>/dev/null)"; tz="${tz:-UTC}"
   set_env "$env" CONFIG "$dir/cfg"
@@ -1000,59 +1206,46 @@ stage_jitsi() {
   set_env "$env" ENABLE_HTTP_REDIRECT 0
   set_env "$env" ENABLE_AUTH 1
   set_env "$env" AUTH_TYPE internal
-  set_env "$env" ENABLE_GUESTS 1
+  set_env "$env" ENABLE_GUESTS "$guests"
   set_env "$env" ENABLE_LOBBY 1
   set_env "$env" ENABLE_PREJOIN_PAGE 1
+  jitsi_privacy_env "$env"
   chmod 600 "$env"
   mkdir -p "$dir"/cfg/{web,transcripts,prosody/config,prosody/prosody-plugins-custom,jicofo,jvb,jigasi,jibri}
 
-  run "Pulling Jitsi images (this can take a few minutes)" retry 3 compose jitsi pull || { gate_fail jitsi "Image pull failed."; return 1; }
-  run "Starting Jitsi containers" compose jitsi up -d || { gate_fail jitsi "docker compose up failed."; return 1; }
-
+  run "Pulling Jitsi images (a few minutes)" retry 3 compose jitsi pull || { gate_fail jitsi "Image pull failed."; return 1; }
+  run "Starting Jitsi" compose jitsi up -d || { gate_fail jitsi "docker compose up failed."; return 1; }
+  port_claim jitsi "$jvb/udp 8000/tcp"; state_set JITSI_JVB_PORT "$jvb"
   ufw_open jitsi "$jvb" udp
   [[ "$(state_get DOCKER_UFW_FIX)" == "1" ]] && ufw_route_open jitsi "$jvb" udp
-  port_claim jitsi "$jvb/udp 8000/tcp"; state_set JITSI_JVB_PORT "$jvb"
-  ok "Firewall: $jvb/udp allowed (tag ms:jitsi)"
   nginx_site jitsi "$d" 8000 16m || { gate_fail jitsi "Nginx site failed."; return 1; }
+  wait_until 120 "Waiting for Jitsi to answer" test "$(http_code "$d")" = 200 || true
+  wait_until 90 "Waiting for the user database" jitsi_prosody about || true
+  run "Creating host user $user" jitsi_prosody register "$user" "$JITSI_XMPP_DOMAIN" "$pass" || warn "Create the user later: Jitsi › 1) Add user"
 
-  wait_until 120 "Waiting for Jitsi web to answer" test "$(http_code "$d")" = 200 || true
-  wait_until 90 "Waiting for Prosody (XMPP) to be ready" jitsi_prosody about || true
-
-  echo; info "Create the first host account (hosts start meetings; guests join with the link)."
-  while true; do ask user "Host username" "admin"; valid_user "$user" && break; warn "Letters, digits, . _ - only."; done
-  ask_secret pass "Password for $user"
-  if run "Creating Jitsi user $user" jitsi_prosody register "$user" "$JITSI_XMPP_DOMAIN" "$pass"; then ok "User $user created."; fi
-
-  if verify_jitsi; then gate_pass jitsi; echo "    Open: ${C_W}https://$d${C_0}"; else gate_fail jitsi "$VERIFY_MSG"; return 1; fi
+  if verify_jitsi; then gate_pass jitsi; steps_end; echo "    Open: ${C_W}https://$d${C_0}"; show_fw_added jitsi
+  else gate_fail jitsi "$VERIFY_MSG"; return 1; fi
 }
 verify_jitsi() {
-  local d n jvb; d="$(state_get DOMAIN_jitsi)"; jvb="$(state_get JITSI_JVB_PORT)"; jvb="${jvb:-10000}"
+  local d n; d="$(state_get DOMAIN_jitsi)"
   [[ -d "$MS_OPT/jitsi" ]] || { VERIFY_MSG="not installed"; return 1; }
   n="$(ctr_running jitsi)"
   (( n >= 4 )) || { VERIFY_MSG="only $n/4 containers running"; return 1; }
-  [[ "$(http_code "$d")" == 200 ]] || { VERIFY_MSG="https://$d does not answer 200"; return 1; }
-  ufw_has jitsi || { VERIFY_MSG="UFW rule for $jvb/udp missing"; return 1; }
+  [[ "$(http_code "$d")" == 200 ]] || { VERIFY_MSG="https://$d does not answer"; return 1; }
+  ufw_has jitsi || { VERIFY_MSG="firewall rule missing (Firewall › Re-apply)"; return 1; }
   VERIFY_MSG="$d · $n containers · $(cat "$MS_OPT/jitsi/.ms-release" 2>/dev/null)"
 }
 
 # =============================================================================
-#  STAGE 6 — ownCloud 10
+#  OWNCLOUD 10 (pinned image; database and Redis never published)
 # =============================================================================
-oc_latest_tag() {
-  local tok t
-  tok="$(curl -fsSL --max-time 15 "https://auth.docker.io/token?service=registry.docker.io&scope=repository:owncloud/server:pull" 2>/dev/null | jq -r .token 2>/dev/null)"
-  [[ -n "$tok" ]] && t="$(curl -fsSL --max-time 20 -H "Authorization: Bearer $tok" "https://registry-1.docker.io/v2/owncloud/server/tags/list?n=5000" 2>/dev/null \
-      | jq -r '.tags[]' 2>/dev/null | grep -E '^10\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)"
-  echo "${t:-10}"
-}
 occ() { compose owncloud exec -T owncloud occ "$@"; }
-
 oc_write_compose() {
-  cat >"$MS_OPT/owncloud/docker-compose.yml" <<'EOF'
+  cat >"$MS_OPT/owncloud/docker-compose.yml" <<EOF
 # managed by master_script — ownCloud 10 (no DB/Redis ports published)
 services:
   owncloud:
-    image: owncloud/server:${OWNCLOUD_VERSION}
+    image: owncloud/server:\${OWNCLOUD_VERSION}
     restart: always
     depends_on:
       mariadb: { condition: service_healthy }
@@ -1060,17 +1253,17 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     environment:
-      - OWNCLOUD_DOMAIN=${OWNCLOUD_DOMAIN}
-      - OWNCLOUD_TRUSTED_DOMAINS=${OWNCLOUD_DOMAIN},localhost
-      - OWNCLOUD_OVERWRITE_CLI_URL=https://${OWNCLOUD_DOMAIN}
+      - OWNCLOUD_DOMAIN=\${OWNCLOUD_DOMAIN}
+      - OWNCLOUD_TRUSTED_DOMAINS=\${OWNCLOUD_DOMAIN},localhost
+      - OWNCLOUD_OVERWRITE_CLI_URL=https://\${OWNCLOUD_DOMAIN}
       - OWNCLOUD_OVERWRITE_PROTOCOL=https
       - OWNCLOUD_DB_TYPE=mysql
       - OWNCLOUD_DB_NAME=owncloud
       - OWNCLOUD_DB_USERNAME=owncloud
-      - OWNCLOUD_DB_PASSWORD=${DB_PASSWORD}
+      - OWNCLOUD_DB_PASSWORD=\${DB_PASSWORD}
       - OWNCLOUD_DB_HOST=mariadb
-      - OWNCLOUD_ADMIN_USERNAME=${ADMIN_USERNAME}
-      - OWNCLOUD_ADMIN_PASSWORD=${ADMIN_PASSWORD}
+      - OWNCLOUD_ADMIN_USERNAME=\${ADMIN_USERNAME}
+      - OWNCLOUD_ADMIN_PASSWORD=\${ADMIN_PASSWORD}
       - OWNCLOUD_MYSQL_UTF8MB4=true
       - OWNCLOUD_REDIS_ENABLED=true
       - OWNCLOUD_REDIS_HOST=redis
@@ -1083,12 +1276,12 @@ services:
       - files:/mnt/data
 
   mariadb:
-    image: mariadb:10.11
+    image: mariadb:$PIN_MARIADB
     restart: always
     environment:
-      - MYSQL_ROOT_PASSWORD=${DB_ROOT_PASSWORD}
+      - MYSQL_ROOT_PASSWORD=\${DB_ROOT_PASSWORD}
       - MYSQL_USER=owncloud
-      - MYSQL_PASSWORD=${DB_PASSWORD}
+      - MYSQL_PASSWORD=\${DB_PASSWORD}
       - MYSQL_DATABASE=owncloud
       - MARIADB_AUTO_UPGRADE=1
     command: ["--max-allowed-packet=128M", "--innodb-log-file-size=64M"]
@@ -1101,7 +1294,7 @@ services:
       - mysql:/var/lib/mysql
 
   redis:
-    image: redis:7
+    image: redis:$PIN_REDIS
     restart: always
     command: ["--databases", "1"]
     healthcheck:
@@ -1118,30 +1311,39 @@ volumes:
   redis:
 EOF
 }
+oc_installed() { occ status --output=json 2>/dev/null | grep -q '"installed":true'; }
 
 stage_owncloud() {
-  title "Stage 6 · ownCloud 10"
-  require_unlocked owncloud || return 1
-  local d dir="$MS_OPT/owncloud" env="$MS_OPT/owncloud/.env" ver admin pass body
+  title "Install ownCloud"
+  local d dir="$MS_OPT/owncloud" env="$MS_OPT/owncloud/.env" admin pass body totp gw
+  steps_begin owncloud 5
+  shared_for owncloud || { gate_fail owncloud "A required part could not be installed (see above)."; return 1; }
 
+  step 3 "Domain & certificate"
+  echo "    ownCloud needs its own subdomain pointing to $(public_ip)."
   d="$(state_get DOMAIN_owncloud)"; [[ -z "$d" ]] && d="$(suggest_domain cloud)"
-  ask_domain d owncloud "ownCloud" "$d"; state_set DOMAIN_owncloud "$d"
+  ask_domain d owncloud OWNCLOUD_DOMAIN "ownCloud" "$d" || { gate_fail owncloud "Cancelled."; return 1; }
+  state_set DOMAIN_owncloud "$d"
   ensure_cert "$d" || { gate_fail owncloud "No certificate for $d."; return 1; }
+
+  step 4 "Settings"
   check_port_free owncloud 8080 tcp || { gate_fail owncloud "Internal port 127.0.0.1:8080 is taken."; return 1; }
   body="$(state_get OC_MAX_UPLOAD)"
-  ask body "Maximum upload size (e.g. 512M, 10G)" "${body:-10G}"
+  if [[ ! -f "$env" ]]; then
+    admin="admin"; ask admin OWNCLOUD_ADMIN "Admin username" "admin" || { gate_fail owncloud "Cancelled."; return 1; }
+    valid_user "$admin" || { gate_fail owncloud "Invalid username (letters, digits, . _ -)."; return 1; }
+    ask_secret pass OWNCLOUD_PASSWORD "Password for $admin"
+  fi
+  ask body OWNCLOUD_MAX_UPLOAD "Maximum upload size (e.g. 512M, 10G)" "${body:-10G}" || { gate_fail owncloud "Cancelled."; return 1; }
   [[ "$body" =~ ^[0-9]+[KkMmGg]$ ]] || body=10G
   state_set OC_MAX_UPLOAD "$body"
+  totp=0; yn OWNCLOUD_TOTP "Install two-factor login (TOTP)?" yes "adds a second login step" && totp=1
 
+  step 5 "Install"
   mkdir -p "$dir"; chmod 700 "$dir"
-  if [[ -f "$env" ]]; then
-    warn "Existing ownCloud settings found — keeping database passwords and admin user."
-  else
-    ver="$(oc_latest_tag)"; info "Latest ownCloud 10 image: ${C_W}$ver${C_0}"
-    while true; do ask admin "ownCloud admin username" "admin"; valid_user "$admin" && break; done
-    ask_secret pass "Password for $admin"
+  if [[ ! -f "$env" ]]; then
     cat >"$env" <<EOF
-OWNCLOUD_VERSION=$ver
+OWNCLOUD_VERSION=$PIN_OWNCLOUD
 OWNCLOUD_DOMAIN=$d
 ADMIN_USERNAME=$admin
 ADMIN_PASSWORD=$pass
@@ -1152,599 +1354,462 @@ EOF
   fi
   set_env "$env" OWNCLOUD_DOMAIN "$d"
   oc_write_compose
-
   run "Pulling ownCloud, MariaDB and Redis images" retry 3 compose owncloud pull || { gate_fail owncloud "Image pull failed."; return 1; }
   run "Starting ownCloud" compose owncloud up -d || { gate_fail owncloud "docker compose up failed."; return 1; }
-  wait_until 300 "Waiting for ownCloud to finish installing" oc_installed || { gate_fail owncloud "ownCloud did not become ready (see: docker compose -p ms-owncloud logs)."; return 1; }
+  wait_until 300 "Waiting for ownCloud to finish installing" oc_installed || { gate_fail owncloud "ownCloud did not become ready."; return 1; }
 
-  # security + proxy settings
+  # proxy, security and privacy settings
+  gw="$(docker network inspect ms-owncloud_default -f '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null)"
   occ config:system:set overwriteprotocol --value=https >>"$MS_LOG" 2>&1
   occ config:system:set overwrite.cli.url --value="https://$d" >>"$MS_LOG" 2>&1
-  # Nginx reaches ownCloud through Docker's proxy, so requests arrive from the network
-  # gateway; trusting it lets brute-force protection see each visitor's real IP.
-  local gw; gw="$(docker network inspect ms-owncloud_default -f '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null)"
   occ config:system:set trusted_proxies 0 --value=127.0.0.1 >>"$MS_LOG" 2>&1
   [[ -n "$gw" ]] && occ config:system:set trusted_proxies 1 --value="$gw" >>"$MS_LOG" 2>&1
   occ config:system:set auth.bruteforce.protection.enabled --value=true --type=boolean >>"$MS_LOG" 2>&1
-  occ config:system:set token_auth_enforced --value=false --type=boolean >>"$MS_LOG" 2>&1
+  occ config:system:set updatechecker --value=false --type=boolean >>"$MS_LOG" 2>&1      # privacy: no phone-home
+  occ config:system:set has_internet_connection --value=true --type=boolean >>"$MS_LOG" 2>&1
   occ background:cron >>"$MS_LOG" 2>&1 || true
-  run "Enabling the Marketplace app" occ app:enable market || warn "Marketplace could not be enabled (you can retry in the ownCloud menu)."
-  if ask_yn "Install two-factor authentication (TOTP) from the Marketplace?" Y; then
-    run "Installing twofactor_totp" occ market:install twofactor_totp || warn "TOTP install failed — install it later from Apps → Market."
-  fi
-  # Drop the admin password from .env now that the install is done
-  set_env "$env" ADMIN_PASSWORD ""
+  run "Enabling the Marketplace app" occ app:enable market || warn "Marketplace could not be enabled (ownCloud › 6) Apps)."
+  (( totp )) && { run "Installing two-factor login (TOTP)" occ market:install twofactor_totp || warn "TOTP install failed — ownCloud › 6) Apps › install twofactor_totp"; }
+  set_env "$env" ADMIN_PASSWORD ""      # the install has consumed it; don't keep it on disk
 
   nginx_site owncloud "$d" 8080 "$body" || { gate_fail owncloud "Nginx site failed."; return 1; }
   port_claim owncloud "8080/tcp"
-  if verify_owncloud; then gate_pass owncloud; echo "    Open: ${C_W}https://$d${C_0}"; else gate_fail owncloud "$VERIFY_MSG"; return 1; fi
+  if command -v fail2ban-client >/dev/null 2>&1; then f2b_write_owncloud; f2b_reload || true; fi
+  if verify_owncloud; then gate_pass owncloud; steps_end; echo "    Open: ${C_W}https://$d${C_0}"; show_fw_added web
+  else gate_fail owncloud "$VERIFY_MSG"; return 1; fi
 }
-oc_installed() { occ status --output=json 2>/dev/null | grep -q '"installed":true'; }
 verify_owncloud() {
   local d; d="$(state_get DOMAIN_owncloud)"
   [[ -d "$MS_OPT/owncloud" ]] || { VERIFY_MSG="not installed"; return 1; }
-  oc_installed || { VERIFY_MSG="occ status: not installed / not running"; return 1; }
-  [[ "$(http_code "$d" /status.php)" == 200 ]] || { VERIFY_MSG="https://$d/status.php does not answer 200"; return 1; }
+  oc_installed || { VERIFY_MSG="ownCloud is not running"; return 1; }
+  [[ "$(http_code "$d" /status.php)" == 200 ]] || { VERIFY_MSG="https://$d does not answer"; return 1; }
   VERIFY_MSG="$d · $(occ status --output=json 2>/dev/null | jq -r .versionstring 2>/dev/null)"
 }
 
 # =============================================================================
-#  STAGE 7 — OpenVPN (angristan/openvpn-install)
+#  VPN helpers (angristan installers, pinned commits)
+# =============================================================================
+vpn_dns_pick() {   # vpn_dns_pick VAR KEY
+  local __c
+  PICK_ZERO="Default (Cloudflare)"
+  pick __c "$2" "DNS servers for VPN clients:" "Cloudflare $STAR" "Quad9 (blocks malware)" "Google" "AdGuard (blocks ads)"
+  case "$__c" in 2|quad9) printf -v "$1" quad9 ;; 3|google) printf -v "$1" google ;; 4|adguard) printf -v "$1" adguard ;; *) printf -v "$1" cloudflare ;; esac
+}
+fetch_pinned() {   # fetch_pinned repo commit file dest
+  run "Downloading $1 (pinned ${2:0:7})" curl -fsSL -o "$4" "https://raw.githubusercontent.com/$1/$2/$3" || return 1
+  bash -n "$4" || { err "Downloaded installer has syntax errors."; return 1; }
+}
+
+# =============================================================================
+#  OPENVPN (angristan/openvpn-install) — no domain, no Docker, no web proxy
 # =============================================================================
 OVPN_SCRIPT="$MS_OPT/openvpn/openvpn-install.sh"
 ovpn() { bash "$OVPN_SCRIPT" --no-color --log "$MS_OPT/openvpn/openvpn-install.log" "$@"; }
 
 stage_openvpn() {
-  title "Stage 7 · OpenVPN"
-  require_unlocked openvpn || return 1
-  local port proto dns client endpoint
-  mkdir -p "$MS_OPT/openvpn" "$MS_OVPN_CLIENTS"; chmod 700 "$MS_OVPN_CLIENTS"
-  run "Downloading angristan/openvpn-install" curl -fsSL -o "$OVPN_SCRIPT" https://raw.githubusercontent.com/angristan/openvpn-install/master/openvpn-install.sh \
-    || { gate_fail openvpn "Download failed."; return 1; }
-  bash -n "$OVPN_SCRIPT" || { gate_fail openvpn "Downloaded script has syntax errors."; return 1; }
+  title "Install OpenVPN"
+  local port proto dns client endpoint c pw=0
+  steps_begin openvpn 3
+  step 1 "Checks"; preflight || { gate_fail openvpn "Basic checks failed."; return 1; }
 
-  ask proto "Protocol (udp recommended, tcp for strict networks)" "udp"; [[ "$proto" == tcp ]] || proto=udp
-  ask_port port openvpn "OpenVPN" "1194" "$proto"
-  ask dns "DNS for clients (cloudflare, quad9, google, adguard, system)" "cloudflare"
+  step 2 "Settings"
+  PICK_ZERO="Default (UDP)"
+  pick c OPENVPN_PROTOCOL "Protocol:" "UDP $STAR — faster" "TCP — for networks that block UDP"
+  [[ "$c" == 2 || "$c" == tcp ]] && proto=tcp || proto=udp
+  ask_port port openvpn OPENVPN_PORT "OpenVPN" "1194" "$proto" || { gate_fail openvpn "Cancelled."; return 1; }
+  vpn_dns_pick dns OPENVPN_DNS
   endpoint="$(public_ip)"
-  ask endpoint "Address clients connect to (IP or hostname)" "$endpoint"
-  while true; do ask client "First client name" "client1"; valid_user "$client" && break; done
+  ask endpoint OPENVPN_ENDPOINT "Address clients connect to (IP or hostname)" "$endpoint" || { gate_fail openvpn "Cancelled."; return 1; }
+  client="client1"; ask client OPENVPN_CLIENT "First client name" "client1" || { gate_fail openvpn "Cancelled."; return 1; }
+  valid_user "$client" || { gate_fail openvpn "Invalid client name (letters, digits, . _ -)."; return 1; }
+  yn OPENVPN_CLIENT_PASSWORD "Protect this client's profile with a password?" no "simpler on phones" && pw=1
 
-  if [[ -f /etc/openvpn/server/server.conf ]]; then
-    warn "OpenVPN is already installed — keeping the existing server."
-  else
+  step 3 "Install"
+  mkdir -p "$MS_OPT/openvpn" "$MS_OVPN_CLIENTS"; chmod 700 "$MS_OVPN_CLIENTS"
+  fetch_pinned angristan/openvpn-install "$PIN_OVPN_COMMIT" openvpn-install.sh "$OVPN_SCRIPT" || { gate_fail openvpn "Download failed."; return 1; }
+  if [[ ! -f /etc/openvpn/server/server.conf ]]; then
     info "Installing OpenVPN (2–5 minutes)…"
-    if ! ovpn install --port "$port" --protocol "$proto" --dns "$dns" --endpoint "$endpoint" --no-client >>"$MS_LOG" 2>&1; then
-      gate_fail openvpn "Installer failed — see $MS_OPT/openvpn/openvpn-install.log"; return 1
-    fi
+    ovpn install --port "$port" --protocol "$proto" --dns "$dns" --endpoint "$endpoint" --no-client >>"$MS_LOG" 2>&1 \
+      || { gate_fail openvpn "Installer failed — see Logs › OpenVPN."; return 1; }
     ok "OpenVPN server installed."
   fi
-  ufw_open openvpn "$port" "$proto"; port_claim openvpn "$port/$proto"
-  state_set OVPN_PORT "$port"; state_set OVPN_PROTO "$proto"
-  ok "Firewall: $port/$proto allowed (tag ms:openvpn)"
+  port_claim openvpn "$port/$proto"; state_set OVPN_PORT "$port"; state_set OVPN_PROTO "$proto"
+  ufw_open openvpn "$port" "$proto"
   vpn_forwarding_sync
-
-  ovpn_add_client "$client" || warn "First client could not be created."
-  if verify_openvpn; then gate_pass openvpn; else gate_fail openvpn "$VERIFY_MSG"; return 1; fi
+  ovpn_add_client "$client" "$pw" || warn "Add the client later: OpenVPN › 1) Add client"
+  if verify_openvpn; then gate_pass openvpn; steps_end; show_fw_added openvpn
+  else gate_fail openvpn "$VERIFY_MSG"; return 1; fi
 }
-ovpn_add_client() {
-  local c="$1" pw=()
-  ask_yn "Protect $c's profile with a password?" N && pw=(--password)
-  if ovpn client add "$c" "${pw[@]}" --output "$MS_OVPN_CLIENTS/$c.ovpn"; then
-    chmod 600 "$MS_OVPN_CLIENTS/$c.ovpn"; ok "Profile: ${C_W}$MS_OVPN_CLIENTS/$c.ovpn${C_0}"
+ovpn_add_client() {   # ovpn_add_client name 0|1
+  local c="$1" opt=()
+  [[ "${2:-0}" == 1 ]] && opt=(--password)
+  if ovpn client add "$c" "${opt[@]}" --output "$MS_OVPN_CLIENTS/$c.ovpn"; then
+    chmod 600 "$MS_OVPN_CLIENTS/$c.ovpn"; ok "Profile: ${C_W}$MS_OVPN_CLIENTS/$c.ovpn${C_0}  (import it in the OpenVPN app)"
   else return 1; fi
 }
 verify_openvpn() {
   local port proto; port="$(state_get OVPN_PORT)"; proto="$(state_get OVPN_PROTO)"
   [[ -f /etc/openvpn/server/server.conf ]] || { VERIFY_MSG="not installed"; return 1; }
-  systemctl is-active --quiet openvpn-server@server || { VERIFY_MSG="openvpn-server@server is not running"; return 1; }
+  systemctl is-active --quiet openvpn-server@server || { VERIFY_MSG="OpenVPN service is not running"; return 1; }
   port_busy "$port" "$proto" || { VERIFY_MSG="not listening on $port/$proto"; return 1; }
-  ufw_has openvpn || { VERIFY_MSG="UFW rule for $port/$proto missing"; return 1; }
-  VERIFY_MSG="$port/$proto · $(ls -1 "$MS_OVPN_CLIENTS"/*.ovpn 2>/dev/null | wc -l) profile(s)"
+  ufw_has openvpn || { VERIFY_MSG="firewall rule missing (Firewall › Re-apply)"; return 1; }
+  VERIFY_MSG="$port/$proto · $(find "$MS_OVPN_CLIENTS" -name '*.ovpn' 2>/dev/null | wc -l) client(s)"
 }
 
 # =============================================================================
-#  STAGE 8 — WireGuard (wg-easy)
+#  WIREGUARD (angristan/wireguard-install) — no domain, no Docker, no web proxy
 # =============================================================================
-WG_CIDR4="10.252.1.0/24"
-WG_CIDR6="fdcc:ad94:bacf:61a4::cafe:0/112"
-wg_write_compose() {
-  cat >"$MS_OPT/wireguard/docker-compose.yml" <<'EOF'
-# managed by master_script — wg-easy v15 (web UI only on 127.0.0.1, behind Nginx)
-services:
-  wg-easy:
-    image: ghcr.io/wg-easy/wg-easy:${WG_EASY_VERSION}
-    container_name: ms-wg-easy
-    restart: unless-stopped
-    env_file: .env
-    networks:
-      wg:
-        ipv4_address: 10.42.42.42
-    volumes:
-      - etc_wireguard:/etc/wireguard
-      - /lib/modules:/lib/modules:ro
-    ports:
-      - "${WG_PORT}:${WG_PORT}/udp"
-      - "127.0.0.1:51821:51821/tcp"
-    cap_add:
-      - NET_ADMIN
-      - SYS_MODULE
-    sysctls:
-      - net.ipv4.ip_forward=1
-      - net.ipv4.conf.all.src_valid_mark=1
-
-networks:
-  wg:
-    driver: bridge
-    ipam:
-      config:
-        - subnet: 10.42.42.0/24
-
-volumes:
-  etc_wireguard:
-EOF
+WG_SCRIPT="$MS_OPT/wg/wireguard-install.sh"
+wgi() { bash "$WG_SCRIPT" --no-color --log "$MS_OPT/wg/wireguard-install.log" "$@"; }
+wg_show_qr() {
+  local f="$MS_WG_CLIENTS/$1.conf"
+  [[ -f "$f" ]] || { warn "No config file for $1."; return 1; }
+  echo "  Scan with the WireGuard app (or import ${C_W}$f${C_0}):"
+  qrencode -t ansiutf8 <"$f" 2>/dev/null || warn "qrencode is not installed."
 }
-wg_cli() { compose wireguard exec -T wg-easy cli "$@"; }
+remove_legacy_wg_easy() {
+  title "Remove the old wg-easy"
+  local d; d="$(state_get DOMAIN_wireguard)"
+  compose wireguard down -v --rmi all --remove-orphans >>"$MS_LOG" 2>&1
+  nginx_site_remove wireguard; ufw_close wireguard >/dev/null; port_release wireguard
+  rm -rf "${MS_OPT:?}/wireguard"; gate_clear wireguard
+  if [[ -n "$d" ]] && yn "" "Also delete the certificate for $d?" yes "no longer needed"; then cert_remove "$d"; fi
+  state_del DOMAIN_wireguard; state_del WG_PORT
+  ok "Old wg-easy removed. Peers made with it must be re-added with the new WireGuard."
+}
 
 stage_wireguard() {
-  title "Stage 8 · WireGuard (wg-easy)"
-  require_unlocked wireguard || return 1
-  local d dir="$MS_OPT/wireguard" env="$MS_OPT/wireguard/.env" port user pass
+  title "Install WireGuard"
+  local port dns client endpoint
+  if legacy_wg_easy; then warn "The old wg-easy is still installed — remove it first (WireGuard › 1)."; gate_fail wireguard "Old wg-easy present."; return 1; fi
+  steps_begin wireguard 3
+  step 1 "Checks"; preflight || { gate_fail wireguard "Basic checks failed."; return 1; }
 
-  d="$(state_get DOMAIN_wireguard)"; [[ -z "$d" ]] && d="$(suggest_domain vpn)"
-  ask_domain d wireguard "WireGuard UI" "$d"; state_set DOMAIN_wireguard "$d"
-  ensure_cert "$d" || { gate_fail wireguard "No certificate for $d."; return 1; }
-  check_port_free wireguard 51821 tcp || { gate_fail wireguard "Internal port 127.0.0.1:51821 is taken."; return 1; }
-  ask_port port wireguard "WireGuard" "51820" udp
-  modprobe wireguard >>"$MS_LOG" 2>&1 || warn "Could not load the wireguard kernel module (wg-easy will try too)."
+  step 2 "Settings"
+  ask_port port wireguard WIREGUARD_PORT "WireGuard" "51820" udp || { gate_fail wireguard "Cancelled."; return 1; }
+  vpn_dns_pick dns WIREGUARD_DNS
+  endpoint="$(public_ip)"
+  ask endpoint WIREGUARD_ENDPOINT "Address clients connect to (IP or hostname)" "$endpoint" || { gate_fail wireguard "Cancelled."; return 1; }
+  client="client1"; ask client WIREGUARD_CLIENT "First client name" "client1" || { gate_fail wireguard "Cancelled."; return 1; }
+  valid_user "$client" || { gate_fail wireguard "Invalid client name (letters, digits, . _ -)."; return 1; }
 
-  mkdir -p "$dir"; chmod 700 "$dir"
-  if [[ -f "$env" ]]; then
-    warn "Existing wg-easy settings found — keeping them."
-    set_env "$env" WG_PORT "$port"
-  else
-    while true; do ask user "Web UI admin username" "admin"; valid_user "$user" && break; done
-    ask_secret pass "Web UI password for $user"
-    cat >"$env" <<EOF
-WG_EASY_VERSION=15
-WG_PORT=$port
-INSECURE=false
-TRUSTED_PROXIES=10.42.42.1
-DISABLE_IPV6=true
-INIT_ENABLED=true
-INIT_USERNAME=$user
-INIT_PASSWORD=$pass
-INIT_HOST=$d
-INIT_PORT=$port
-INIT_DNS=1.1.1.1,9.9.9.9
-INIT_IPV4_CIDR=$WG_CIDR4
-INIT_IPV6_CIDR=$WG_CIDR6
-EOF
-    chmod 600 "$env"
+  step 3 "Install"
+  mkdir -p "$MS_OPT/wg" "$MS_WG_CLIENTS"; chmod 700 "$MS_WG_CLIENTS"
+  fetch_pinned angristan/wireguard-install "$PIN_WG_COMMIT" wireguard-install.sh "$WG_SCRIPT" || { gate_fail wireguard "Download failed."; return 1; }
+  if [[ ! -f /etc/wireguard/params ]]; then
+    info "Installing WireGuard (1–3 minutes)…"
+    wgi install --endpoint "$endpoint" --port "$port" --dns "$dns" --no-client >>"$MS_LOG" 2>&1 \
+      || { gate_fail wireguard "Installer failed — see Logs › WireGuard."; return 1; }
+    ok "WireGuard server installed."
   fi
-  wg_write_compose
-
-  run "Pulling wg-easy image" retry 3 compose wireguard pull || { gate_fail wireguard "Image pull failed."; return 1; }
-  run "Starting wg-easy" compose wireguard up -d || { gate_fail wireguard "docker compose up failed."; return 1; }
+  port_claim wireguard "$port/udp"; state_set WG_PORT "$port"
   ufw_open wireguard "$port" udp
-  [[ "$(state_get DOCKER_UFW_FIX)" == "1" ]] && ufw_route_open wireguard "$port" udp
-  port_claim wireguard "$port/udp 51821/tcp"; state_set WG_PORT "$port"
-  ok "Firewall: $port/udp allowed (tag ms:wireguard)"
   vpn_forwarding_sync
-  nginx_site wireguard "$d" 51821 1m || { gate_fail wireguard "Nginx site failed."; return 1; }
-  wait_until 90 "Waiting for the wg-easy web UI" test "$(http_code "$d")" = 200 || true
-
-  # Remove the initial password from .env (setup has consumed it)
-  if grep -q '^INIT_PASSWORD=.' "$env"; then
-    sed -i -E '/^INIT_(ENABLED|USERNAME|PASSWORD)=/d' "$env"
-    compose wireguard up -d >>"$MS_LOG" 2>&1
-  fi
-  if verify_wireguard; then gate_pass wireguard; echo "    Open: ${C_W}https://$d${C_0}  (add peers there)"; else gate_fail wireguard "$VERIFY_MSG"; return 1; fi
+  wg_add_client "$client" || warn "Add the client later: WireGuard › 1) Add client"
+  if verify_wireguard; then gate_pass wireguard; steps_end; show_fw_added wireguard
+  else gate_fail wireguard "$VERIFY_MSG"; return 1; fi
 }
+wg_add_client() {
+  local c="$1"
+  if wgi client add "$c" --output "$MS_WG_CLIENTS/$c.conf" >>"$MS_LOG" 2>&1; then
+    chmod 600 "$MS_WG_CLIENTS/$c.conf"; ok "Client $c: ${C_W}$MS_WG_CLIENTS/$c.conf${C_0}"
+    wg_show_qr "$c"
+  else return 1; fi
+}
+wg_nic() { local n; n="$(sed -n 's/^SERVER_WG_NIC=//p' /etc/wireguard/params 2>/dev/null)"; echo "${n:-wg0}"; }
 verify_wireguard() {
-  local d port; d="$(state_get DOMAIN_wireguard)"; port="$(state_get WG_PORT)"
-  [[ -d "$MS_OPT/wireguard" ]] || { VERIFY_MSG="not installed"; return 1; }
-  (( $(ctr_running wireguard) >= 1 )) || { VERIFY_MSG="wg-easy container not running"; return 1; }
-  [[ "$(http_code "$d")" =~ ^(200|302)$ ]] || { VERIFY_MSG="https://$d does not answer"; return 1; }
-  ufw_has wireguard || { VERIFY_MSG="UFW rule for $port/udp missing"; return 1; }
-  VERIFY_MSG="$d · $port/udp"
+  local port; port="$(state_get WG_PORT)"
+  [[ -f /etc/wireguard/params ]] || { VERIFY_MSG="not installed"; return 1; }
+  systemctl is-active --quiet "wg-quick@$(wg_nic)" || { VERIFY_MSG="WireGuard interface is down"; return 1; }
+  port_busy "${port:-51820}" udp || { VERIFY_MSG="not listening on ${port:-51820}/udp"; return 1; }
+  ufw_has wireguard || { VERIFY_MSG="firewall rule missing (Firewall › Re-apply)"; return 1; }
+  VERIFY_MSG="${port:-51820}/udp · $(find "$MS_WG_CLIENTS" -name '*.conf' 2>/dev/null | wc -l) client(s)"
 }
 
 # =============================================================================
-#  STATUS DASHBOARD
+#  UNINSTALL / ROLLBACK (only this component; shared ports kept if still used)
 # =============================================================================
-ST=""; SMSG=""
-comp_status() {
-  local s="$1" rc
-  ST=none; SMSG="not installed"
+uninstall_component() {   # uninstall_component comp deldata(0|1) [quiet]
+  local s="$1" deldata="$2" quiet="${3:-}" d
+  d="$(state_get "DOMAIN_$s")"
   case "$s" in
-    preflight) gate_ok preflight && { ST=ok; SMSG="passed · IP $(state_get PUBLIC_IP)"; } ;;
-    base)
-      if gate_ok base; then
-        if docker_ok; then ST=ok; SMSG="$(docker --version 2>/dev/null | cut -d, -f1)"; else ST=fail; SMSG="Docker is not running"; fi
-      fi ;;
-    harden)  gate_ok harden && { if verify_harden; then ST=ok; else ST=fail; fi; SMSG="$VERIFY_MSG"; } ;;
-    proxy)   gate_ok proxy  && { if verify_proxy;  then ST=ok; else ST=fail; fi; SMSG="$VERIFY_MSG"; } ;;
-    domains) gate_ok domains && { verify_domains; rc=$?; case $rc in 0) ST=ok;; 2) ST=warn;; *) ST=fail;; esac; SMSG="$VERIFY_MSG"; } ;;
-    jitsi|owncloud|openvpn|wireguard)
-      if gate_ok "$s" || [[ -d "$MS_OPT/$s" && "$s" != openvpn ]] || [[ "$s" == openvpn && -f /etc/openvpn/server/server.conf ]]; then
-        if "verify_$s"; then ST=ok; else ST=fail; fi; SMSG="$VERIFY_MSG"
-      elif is_skipped "$s"; then ST=skip; SMSG="skipped (install any time from its menu)"
-      fi ;;
+    jitsi|owncloud)
+      if [[ -f "$MS_OPT/$s/docker-compose.yml" ]] && docker_ok; then
+        if [[ "$deldata" == 1 ]]; then run "Removing $s containers, volumes and images" compose "$s" down -v --rmi all --remove-orphans
+        else run "Removing $s containers (data kept)" compose "$s" down --remove-orphans; fi
+      fi
+      nginx_site_remove "$s"
+      [[ "$deldata" == 1 ]] && rm -rf "${MS_OPT:?}/$s"
+      ;;
+    openvpn)
+      if [[ -f /etc/openvpn/server/server.conf ]]; then
+        [[ -f "$OVPN_SCRIPT" ]] || fetch_pinned angristan/openvpn-install "$PIN_OVPN_COMMIT" openvpn-install.sh "$OVPN_SCRIPT"
+        run "Uninstalling OpenVPN" ovpn uninstall --force
+      fi
+      [[ "$deldata" == 1 ]] && rm -rf "$MS_OVPN_CLIENTS" "${MS_OPT:?}/openvpn"
+      ;;
+    wireguard)
+      if [[ -f /etc/wireguard/params ]]; then
+        [[ -f "$WG_SCRIPT" ]] || fetch_pinned angristan/wireguard-install "$PIN_WG_COMMIT" wireguard-install.sh "$WG_SCRIPT"
+        run "Uninstalling WireGuard" wgi uninstall --force
+      fi
+      [[ "$deldata" == 1 ]] && rm -rf "$MS_WG_CLIENTS" "${MS_OPT:?}/wg"
+      ;;
   esac
-  if [[ "$ST" == none ]] && ! is_unlocked "$s"; then ST=lock; SMSG="locked — needs: $(missing_deps "$s")"; fi
-}
-status_line() {
-  local s="$1" icon col
-  comp_status "$s"
-  case "$ST" in
-    ok)   icon="✅"; col="$C_G" ;;  warn) icon="⚠ "; col="$C_Y" ;;
-    fail) icon="⚠ "; col="$C_Y"; SMSG="DEGRADED: $SMSG" ;;
-    lock) icon="🔒"; col="$C_D" ;;  skip) icon="⏭ "; col="$C_D" ;;
-    *)    icon="❌"; col="$C_R" ;;
-  esac
-  printf '  %s %s%-32s%s %s%s%s\n' "$icon" "$col" "${STAGE_TITLE[$s]}" "$C_0" "$C_D" "$SMSG" "$C_0"
-}
-dashboard() {
-  local host; host="$(hostname -f 2>/dev/null || hostname)"
-  echo
-  printf '%s╔══════════════════════════════════════════════════════════════╗%s\n' "$C_B" "$C_0"
-  local head; head="$(printf 'MASTER SCRIPT v%s | Ubuntu %s | %s' "$MS_VERSION" "$(os_version)" "$host")"
-  printf '%s║%s  %s%-60.60s%s%s║%s\n' "$C_B" "$C_0" "$C_BOLD$C_W" "$head" "$C_0" "$C_B" "$C_0"
-  printf '%s╚══════════════════════════════════════════════════════════════╝%s\n' "$C_B" "$C_0"
-  printf '  %sSTATUS%s\n' "$C_BOLD" "$C_0"
-  local s; for s in "${STAGES[@]}"; do status_line "$s"; done
-}
-
-# =============================================================================
-#  INSTALL / CONTINUE (gated)
-# =============================================================================
-next_stage() {
-  local s
-  for s in "${STAGES[@]}"; do
-    gate_ok "$s" && continue
-    is_skipped "$s" && continue
-    echo "$s"; return
-  done
-}
-is_app() { [[ " ${APPS[*]} " == *" $1 "* ]]; }
-
-run_stage() {   # run_stage name → retry/log/back loop on failure
-  local s="$1" c
-  require_unlocked "$s" || return 1
-  while true; do
-    if "stage_$s"; then state_del "SKIP_$s"; return 0; fi
-    echo; echo "  ${C_BOLD}r${C_0}) retry   ${C_BOLD}l${C_0}) view log   ${C_BOLD}b${C_0}) back"
-    read -r -p "  Choose [r/l/b]: " c || c=b
-    case "$c" in r|R) continue ;; l|L) view_log ;; *) return 1 ;; esac
-  done
-}
-
-menu_install() {
-  local s c
-  while true; do
-    s="$(next_stage)"
-    if [[ -z "$s" ]]; then title "Setup complete"; ok "Every stage has passed or was skipped."; pause; return; fi
-    title "Next stage: ${STAGE_TITLE[$s]}"
-    stage_blurb "$s"
-    if is_app "$s"; then echo; echo "  ${C_BOLD}i${C_0}) install   ${C_BOLD}s${C_0}) skip (install later from its menu)   ${C_BOLD}b${C_0}) back"; read -r -p "  Choose [i/s/b]: " c || c=b
-    else echo; echo "  ${C_BOLD}i${C_0}) run this stage   ${C_BOLD}b${C_0}) back"; read -r -p "  Choose [i/b]: " c || c=b; fi
-    case "$c" in
-      i|I) run_stage "$s" || { pause; return; } ; echo; ask_yn "Continue with the next stage?" Y || return ;;
-      s|S) if is_app "$s"; then state_set "SKIP_$s" 1; info "Skipped ${STAGE_TITLE[$s]}."; fi ;;
-      *) return ;;
-    esac
-  done
-}
-stage_blurb() {
-  case "$1" in
-    preflight) echo "  Checks OS, RAM/CPU/disk, internet, public IP, clock and ports 80/443. Installs curl/dig/jq/git." ;;
-    base)      echo "  Upgrades packages and installs Docker Engine + Compose from Docker's repository." ;;
-    harden)    echo "  UFW (SSH allowed first), Docker/UFW leak fix, fail2ban, SSH hardening, automatic security updates." ;;
-    proxy)     echo "  Nginx as the single HTTPS entry point (80/443) with certbot for Let's Encrypt." ;;
-    domains)   echo "  Asks your domain + e-mail, checks DNS → $(public_ip), and issues a certificate per subdomain." ;;
-    jitsi)     echo "  Latest stable docker-jitsi-meet. Hosts log in; guests join with the link. Opens UDP 10000." ;;
-    owncloud)  echo "  ownCloud 10 with MariaDB + Redis, Marketplace, brute-force protection. No extra ports." ;;
-    openvpn)   echo "  OpenVPN via angristan/openvpn-install (ECDSA, tls-crypt-v2). Opens UDP 1194 (or your choice)." ;;
-    wireguard) echo "  wg-easy with web UI behind Nginx. Opens UDP 51820." ;;
-  esac
-}
-
-# =============================================================================
-#  APP MENUS
-# =============================================================================
-app_guard() {   # app_guard comp → 0 if installed, else offers install
-  local s="$1"
-  if gate_ok "$s" || [[ -d "$MS_OPT/$s" && "$s" != openvpn ]] || [[ "$s" == openvpn && -f /etc/openvpn/server/server.conf ]]; then return 0; fi
-  warn "${STAGE_TITLE[$s]} is not installed."
-  if is_unlocked "$s"; then ask_yn "Install it now?" Y && run_stage "$s"; else require_unlocked "$s"; fi
-  pause; return 1
-}
-menu_header() { title "$1"; comp_status "$2"; printf '  Status: %s\n' "$( [[ $ST == ok ]] && echo "${C_G}✅ $SMSG${C_0}" || echo "${C_Y}⚠ $SMSG${C_0}")"; echo; }
-
-menu_jitsi() {
-  app_guard jitsi || return
-  local c u p dir="$MS_OPT/jitsi"
-  while true; do
-    menu_header "Jitsi Meet › $(state_get DOMAIN_jitsi)" jitsi
-    cat <<EOF
-  1) Add user                 5) Guests allowed on/off (now: $( [[ "$(get_env "$dir/.env" ENABLE_GUESTS)" == 1 ]] && echo on || echo off))
-  2) Delete user              6) Restart / stop / start
-  3) Change password          7) Container status & logs
-  4) List users               8) Upgrade to latest stable release
-  0) Back
-EOF
-    read -r -p "  Choose: " c || return
-    case "$c" in
-      1) while true; do ask u "New username"; valid_user "$u" && break; warn "Letters, digits, . _ - only."; done
-         ask_secret p "Password for $u"; run "Creating $u" jitsi_prosody register "$u" "$JITSI_XMPP_DOMAIN" "$p"; pause ;;
-      2) jitsi_list_users; ask u "Username to delete"; [[ -n "$u" ]] && confirm_name "$u" && run "Deleting $u" jitsi_prosody deluser "$u@$JITSI_XMPP_DOMAIN"; pause ;;
-      3) jitsi_list_users; ask u "Username"; [[ -n "$u" ]] && { ask_secret p "New password for $u"; run "Changing password for $u" jitsi_prosody register "$u" "$JITSI_XMPP_DOMAIN" "$p"; }; pause ;;
-      4) jitsi_list_users; pause ;;
-      5) if [[ "$(get_env "$dir/.env" ENABLE_GUESTS)" == 1 ]]; then set_env "$dir/.env" ENABLE_GUESTS 0; else set_env "$dir/.env" ENABLE_GUESTS 1; fi
-         run "Applying guest setting" compose jitsi up -d; pause ;;
-      6) ask u "restart / stop / start" "restart"; case "$u" in restart|stop|start) run "Jitsi $u" compose jitsi "$u";; esac; pause ;;
-      7) compose jitsi ps; echo; compose jitsi logs --tail 30; pause ;;
-      8) jitsi_upgrade; pause ;;
-      0|b|q) return ;;
-    esac
-  done
-}
-jitsi_list_users() {
-  local d; d="$(jitsi_accounts_dir)"; echo "  ${C_BOLD}Jitsi users:${C_0}"
-  if compgen -G "$d/*.dat" >/dev/null; then for f in "$d"/*.dat; do echo "   • $(basename "$f" .dat | sed 's/%2e/./g;s/%2d/-/g;s/%5f/_/g')"; done
-  else echo "   (none)"; fi
-}
-jitsi_upgrade() {
-  local cur new tmp dir="$MS_OPT/jitsi"
-  cur="$(cat "$dir/.ms-release" 2>/dev/null)"; new="$(latest_gh_tag jitsi/docker-jitsi-meet '^stable-[0-9]+(-[0-9]+)?$')"
-  info "Installed: $cur   Latest: $new"
-  [[ -z "$new" || "$new" == "$cur" ]] && { ok "Already on the latest stable release."; return; }
-  ask_yn "Upgrade to $new? (.env and config are kept; containers restart)" N || return
-  tar -czf "$MS_BACKUP/jitsi-cfg-$(date +%Y%m%d-%H%M%S).tgz" -C "$dir" .env cfg 2>/dev/null
-  tmp="$(mktemp -d)"; jitsi_fetch_release "$new" "$tmp" || { rm -rf "$tmp"; return 1; }
-  ( shopt -s dotglob; for f in "$tmp"/*; do b="$(basename "$f")"; [[ "$b" == ".env" || "$b" == "cfg" ]] && continue; rm -rf "${dir:?}/$b"; cp -a "$f" "$dir/"; done )
-  rm -rf "$tmp"; echo "$new" >"$dir/.ms-release"
-  run "Pulling new images" compose jitsi pull && run "Restarting Jitsi" compose jitsi up -d
-  diff <(grep -oE '^#?[A-Z_]+=' "$dir/env.example" | tr -d '#=' | sort -u) <(grep -oE '^[A-Z_]+=' "$dir/.env" | tr -d '=' | sort -u) | grep '^<' | head -n 20 \
-    | sed 's/^< /    new option available: /' || true
-}
-
-menu_owncloud() {
-  app_guard owncloud || return
-  local c u p n
-  while true; do
-    menu_header "ownCloud › $(state_get DOMAIN_owncloud)" owncloud
-    cat <<'EOF'
-  1) Add user             6) Apps: list / enable / disable / install (Market)
-  2) Delete user          7) Maintenance mode on/off
-  3) Reset user password  8) Run an occ command
-  4) List users           9) Backup database + config
-  5) Reset admin password 10) Restart / status / logs
-  0) Back
-EOF
-    read -r -p "  Choose: " c || return
-    case "$c" in
-      1) while true; do ask u "New username"; valid_user "$u" && break; done; ask n "Display name" "$u"; ask_secret p "Password for $u"
-         OC_PASS="$p" run "Creating $u" compose owncloud exec -T -e OC_PASS owncloud occ user:add --password-from-env --display-name="$n" "$u"; pause ;;
-      2) occ user:list; ask u "Username to delete"; [[ -n "$u" ]] && confirm_name "$u" && run "Deleting $u (and their files)" occ user:delete "$u"; pause ;;
-      3|5) if [[ "$c" == 5 ]]; then u="$(get_env "$MS_OPT/owncloud/.env" ADMIN_USERNAME)"; else occ user:list; ask u "Username"; fi
-         [[ -n "$u" ]] && { ask_secret p "New password for $u"; OC_PASS="$p" run "Resetting password for $u" compose owncloud exec -T -e OC_PASS owncloud occ user:resetpassword --password-from-env "$u"; }; pause ;;
-      4) occ user:list; pause ;;
-      6) oc_apps_menu ;;
-      7) if occ maintenance:mode 2>/dev/null | grep -q enabled; then run "Maintenance mode OFF" occ maintenance:mode --off; else run "Maintenance mode ON" occ maintenance:mode --on; fi; pause ;;
-      8) read -r -p "  occ " n || true; [[ -n "$n" ]] && { read -r -a args <<<"$n"; occ "${args[@]}"; }; pause ;;
-      9) oc_backup; pause ;;
-      10) ask u "restart / stop / start / logs" "restart"; case "$u" in restart|stop|start) run "ownCloud $u" compose owncloud "$u";; logs) compose owncloud logs --tail 40;; esac; compose owncloud ps; pause ;;
-      0|b|q) return ;;
-    esac
-  done
-}
-oc_apps_menu() {
-  local c a
-  echo "  1) list   2) enable   3) disable   4) install from Marketplace   0) back"
-  read -r -p "  Choose: " c || return
-  case "$c" in
-    1) occ app:list ;;
-    2) ask a "App id"; [[ -n "$a" ]] && run "Enabling $a" occ app:enable "$a" ;;
-    3) ask a "App id"; [[ -n "$a" ]] && run "Disabling $a" occ app:disable "$a" ;;
-    4) ask a "Marketplace app id (e.g. twofactor_totp, files_texteditor)"; [[ -n "$a" ]] && run "Installing $a" occ market:install "$a" ;;
-  esac
-  pause
-}
-oc_backup() {
-  local ts out dir="/root/ms-backups"; ts="$(date +%Y%m%d-%H%M%S)"; out="$dir/owncloud-$ts"; mkdir -p "$out"; chmod 700 "$dir"
-  occ maintenance:mode --on >>"$MS_LOG" 2>&1
-  run "Dumping database" bash -c "cd '$MS_OPT/owncloud' && docker compose -p ms-owncloud exec -T mariadb sh -c 'mariadb-dump --single-transaction -u root -p\"\$MYSQL_ROOT_PASSWORD\" owncloud' > '$out/owncloud.sql'"
-  run "Copying config" bash -c "cd '$MS_OPT/owncloud' && docker compose -p ms-owncloud cp owncloud:/mnt/data/config '$out/config'"
-  cp -a "$MS_OPT/owncloud/.env" "$MS_OPT/owncloud/docker-compose.yml" "$out/" 2>/dev/null
-  occ maintenance:mode --off >>"$MS_LOG" 2>&1
-  chmod -R go-rwx "$out"
-  ok "Backup in $out (user files stay in the Docker volume ms-owncloud_files)."
-}
-
-menu_openvpn() {
-  app_guard openvpn || return
-  local c u
-  while true; do
-    menu_header "OpenVPN › $(state_get OVPN_PORT)/$(state_get OVPN_PROTO)" openvpn
-    cat <<EOF
-  1) Add client (.ovpn saved in $MS_OVPN_CLIENTS)
-  2) Revoke client
-  3) List clients
-  4) Renew client certificate
-  5) Service status / restart
-  0) Back
-EOF
-    read -r -p "  Choose: " c || return
-    case "$c" in
-      1) while true; do ask u "Client name"; valid_user "$u" && break; done; ovpn_add_client "$u"; pause ;;
-      2) ovpn client list; ask u "Client to revoke"; [[ -n "$u" ]] && confirm_name "$u" && { run "Revoking $u" ovpn client revoke "$u" && rm -f "$MS_OVPN_CLIENTS/$u.ovpn"; }; pause ;;
-      3) ovpn client list; pause ;;
-      4) ovpn client list; ask u "Client to renew"; [[ -n "$u" ]] && run "Renewing $u" ovpn client renew "$u"; pause ;;
-      5) systemctl --no-pager status openvpn-server@server | head -n 12; ask_yn "Restart OpenVPN?" N && run "Restarting OpenVPN" systemctl restart openvpn-server@server; pause ;;
-      0|b|q) return ;;
-    esac
-  done
-}
-
-menu_wireguard() {
-  app_guard wireguard || return
-  local c p
-  while true; do
-    menu_header "WireGuard › $(state_get DOMAIN_wireguard)" wireguard
-    cat <<'EOF'
-  1) Show web UI address (add / remove / disable peers there)
-  2) Reset web UI admin password
-  3) List peers
-  4) Restart / status / logs
-  0) Back
-EOF
-    read -r -p "  Choose: " c || return
-    case "$c" in
-      1) echo "    ${C_W}https://$(state_get DOMAIN_wireguard)${C_0}"; pause ;;
-      2) ask_secret p "New web UI password"; run "Resetting password" wg_cli db:admin:reset --password "$p"; pause ;;
-      3) wg_cli clients:list; pause ;;
-      4) ask p "restart / status / logs" "status"; case "$p" in restart) run "Restarting wg-easy" compose wireguard restart;; logs) compose wireguard logs --tail 40;; esac; compose wireguard ps; pause ;;
-      0|b|q) return ;;
-    esac
-  done
-}
-
-# =============================================================================
-#  FIREWALL / FAIL2BAN / CERTIFICATES / HARDENING
-# =============================================================================
-menu_firewall() {
-  command -v ufw >/dev/null || { warn "UFW is not installed yet (Stage 2)."; pause; return; }
-  local c p proto src n line sp t out
-  while true; do
-    title "Firewall (UFW)"; ufw status | head -n1
-    cat <<'EOF'
-  1) Show all rules (numbered)      4) Delete a rule
-  2) Show rules by component        5) Allow SSH only from my IP
-  3) Add a rule                     6) Re-apply rules for installed components
-  0) Back
-EOF
-    read -r -p "  Choose: " c || return
-    case "$c" in
-      1) ufw status numbered; pause ;;
-      2) for t in ssh web jitsi openvpn wireguard custom; do printf '  %s%s%s\n' "$C_BOLD" "ms:$t" "$C_0"; out="$(ufw status numbered | grep -E "# ms:${t}[[:space:]]*\$")"; [[ -n "$out" ]] && printf '%s\n' "$out" | sed 's/^/     /' || echo "     (none)"; done; pause ;;
-      3) ask p "Port"; valid_port "$p" || { warn "Invalid port."; pause; continue; }
-         ask proto "Protocol (tcp/udp)" "tcp"; [[ "$proto" =~ ^(tcp|udp)$ ]] || proto=tcp
-         ask src "Allowed source (any, or IP/CIDR)" "any"; [[ "$src" == any ]] || valid_ipcidr "$src" || { warn "Invalid source."; pause; continue; }
-         ufw_open custom "$p" "$proto" "$src" && ok "Allowed $p/$proto from $src (tag ms:custom)"; pause ;;
-      4) ufw status numbered; ask n "Rule number to delete"; [[ "$n" =~ ^[0-9]+$ ]] || { pause; continue; }
-         line="$(ufw status numbered | grep -E "^\[ *$n\]")"; echo "  $line"
-         sp="$(ssh_port)"
-         if [[ "$line" == *" $sp/tcp "* ]] && (( $(ufw status | grep -cE "^$sp/tcp ") <= 1 )); then err "That's the only rule allowing SSH — refusing (you'd be locked out)."; pause; continue; fi
-         ask_yn "Delete this rule?" N && ufw --force delete "$n"; pause ;;
-      5) fw_ssh_myip; pause ;;
-      6) fw_reapply; pause ;;
-      0|b|q) return ;;
-    esac
-  done
-}
-fw_ssh_myip() {
-  local ip sp; ip="${SSH_CLIENT%% *}"; sp="$(ssh_port)"
-  ask ip "Your IP address (or CIDR)" "$ip"; valid_ipcidr "$ip" || { warn "Invalid IP."; return; }
-  ufw_open ssh "$sp" tcp "$ip"; ok "Allowed SSH $sp/tcp from $ip."
-  warn "Only remove the 'Anywhere' SSH rule if your IP never changes — or you'll be locked out."
-  if ask_yn "Remove the SSH rule that allows everyone?" N; then
-    local n; n="$(ufw status numbered | grep -E "\] $sp/tcp +ALLOW IN +Anywhere( \(v6\))? +# ms:ssh" | sed -nE 's/^\[ *([0-9]+)\].*/\1/p' | sort -rn)"
-    for x in $n; do ufw --force delete "$x" >>"$MS_LOG" 2>&1; done; ok "SSH now only from $ip."
+  ufw_close_owned "$s"
+  [[ -f "$F2B_DIR/ms-$s.conf" ]] && { rm -f "$F2B_DIR/ms-$s.conf"; f2b_reload || true; }
+  port_release "$s"; gate_clear "$s"
+  [[ "$s" == jitsi || "$s" == owncloud ]] && web_ports_release
+  [[ "$s" == openvpn || "$s" == wireguard ]] && vpn_forwarding_sync
+  if [[ -z "$quiet" && -n "$d" && -d "/etc/letsencrypt/live/$d" ]]; then
+    if yn "" "Also delete the certificate for $d?" no "keep it if you'll reinstall"; then cert_remove "$d"; state_del "DOMAIN_$s"; fi
   fi
 }
-fw_reapply() {
-  local p
-  gate_ok harden && { ufw_has ssh || ufw_open ssh "$(ssh_port)" tcp; }
-  gate_ok proxy && { ufw_has web || { ufw_open web 80 tcp; ufw_open web 443 tcp; }; }
-  if gate_ok jitsi; then p="$(state_get JITSI_JVB_PORT)"; p="${p:-10000}"; ufw_close jitsi; ufw_open jitsi "$p" udp; [[ "$(state_get DOCKER_UFW_FIX)" == 1 ]] && ufw_route_open jitsi "$p" udp; fi
-  if gate_ok openvpn; then ufw_close openvpn; ufw_open openvpn "$(state_get OVPN_PORT)" "$(state_get OVPN_PROTO)"; fi
-  if gate_ok wireguard; then p="$(state_get WG_PORT)"; ufw_close wireguard; ufw_open wireguard "$p" udp; [[ "$(state_get DOCKER_UFW_FIX)" == 1 ]] && ufw_route_open wireguard "$p" udp; fi
-  [[ "$(state_get DOCKER_UFW_FIX)" == 1 ]] && docker_ufw_fix_apply
-  ok "Rules re-applied."; ufw status | grep '# ms:'
+# rollback_comp comp → undoes a failed/partial install (data of a fresh install is deleted)
+rollback_comp() {
+  info "Rolling back the partial ${STAGE_TITLE[$1]} install…"
+  uninstall_component "$1" 1 quiet
+  state_del INSTALLING
+  ok "Rolled back. Shared parts (Docker, web proxy) and other components are untouched."
 }
 
-menu_fail2ban() {
-  command -v fail2ban-client >/dev/null || { warn "fail2ban is not installed yet (Stage 2)."; pause; return; }
-  local c j ip v ips
-  while true; do
-    title "fail2ban"; printf '  Jails: %s\n' "$(f2b_jails | tr '\n' ' ')"
-    cat <<'EOF'
-  1) Jail overview                  5) Whitelist an IP
-  2) Banned IPs per jail            6) Change bantime / findtime / maxretry
-  3) Unban an IP                    7) Enable / disable a jail
-  4) Ban an IP manually             0) Back
-EOF
-    read -r -p "  Choose: " c || return
-    case "$c" in
-      1) fail2ban-client status; pause ;;
-      2) for j in $(f2b_jails); do printf '  %s%s%s: ' "$C_BOLD" "$j" "$C_0"; fail2ban-client status "$j" | sed -n 's/.*Banned IP list:[[:space:]]*//p'; done; pause ;;
-      3) ask ip "IP to unban"; [[ -n "$ip" ]] && run "Unbanning $ip everywhere" fail2ban-client unban "$ip"; pause ;;
-      4) ask ip "IP to ban"; valid_ipcidr "$ip" || { pause; continue; }; ask j "Jail" "sshd"; run "Banning $ip in $j" fail2ban-client set "$j" banip "$ip"; pause ;;
-      5) ask ip "IP/CIDR to whitelist"; valid_ipcidr "$ip" || { pause; continue; }
-         ips="$(state_get F2B_IGNORE)"; state_set F2B_IGNORE "$(echo "$ips $ip" | xargs)"; f2b_write_ignore; run "Reloading fail2ban" f2b_reload; pause ;;
-      6) v="$(state_get F2B_BANTIME)"; ask v "bantime (e.g. 1h, 1d)" "${v:-1h}"; state_set F2B_BANTIME "$v"
-         v="$(state_get F2B_FINDTIME)"; ask v "findtime (e.g. 10m)" "${v:-10m}"; state_set F2B_FINDTIME "$v"
-         v="$(state_get F2B_MAXRETRY)"; ask v "maxretry" "${v:-5}"; state_set F2B_MAXRETRY "$v"
-         f2b_write_base; run "Reloading fail2ban" f2b_reload; pause ;;
-      7) ask j "Jail name (e.g. sshd, nginx-botsearch, recidive)"; [[ -z "$j" ]] && continue
-         if [[ -f "$F2B_DIR/ms-toggle-$j.local" ]]; then rm -f "$F2B_DIR/ms-toggle-$j.local"; info "Enabling $j"
-         else [[ "$j" == sshd ]] && { warn "Disabling the sshd jail weakens SSH protection."; ask_yn "Sure?" N || continue; }; printf '[%s]\nenabled = false\n' "$j" >"$F2B_DIR/ms-toggle-$j.local"; info "Disabling $j"; fi
-         run "Reloading fail2ban" f2b_reload; pause ;;
-      0|b|q) return ;;
-    esac
+# =============================================================================
+#  BACKUPS — encrypted with age; the server only ever has the PUBLIC key
+# =============================================================================
+backup_ready() { [[ -s "$MS_AGE_PUB" ]] && command -v age >/dev/null 2>&1; }
+backup_keep()  { local k; k="$(state_get BKP_KEEP)"; echo "${k:-7}"; }
+
+backup_setup() {
+  title "Set up encrypted backups"
+  command -v age >/dev/null 2>&1 || run "Installing age (encryption tool)" apt_install age || return 1
+  if backup_ready; then
+    warn "Encryption is already set up. A new key pair makes OLD backups unreadable with the new key."
+    yn "" "Create a new key pair anyway?" no || return 0
+  fi
+  local out pub sec
+  out="$(age-keygen 2>/dev/null)" || { err "age-keygen failed."; return 1; }
+  pub="$(printf '%s\n' "$out" | sed -n 's/^# public key: //p')"
+  sec="$(printf '%s\n' "$out" | grep '^AGE-SECRET-KEY-')"
+  [[ -n "$pub" && -n "$sec" ]] || { err "Could not create the key pair."; return 1; }
+  echo
+  echo "  ${C_BOLD}Your PRIVATE backup key — shown ONCE, never stored on this server:${C_0}"
+  echo
+  echo "    ${C_W}$sec${C_0}"
+  echo
+  echo "  Save it now on YOUR OWN device (password manager or offline note)."
+  echo "  Without it, backups can't be restored. With it, anyone can read them."
+  unset out
+  while ! yn "" "Have you saved the private key?" no; do warn "Save it first — it will not be shown again."; done
+  sec=""; clear 2>/dev/null || true
+  mkdir -p "$MS_BKP"; chmod 700 "$MS_BKP"
+  printf '%s\n' "$pub" >"$MS_AGE_PUB"; chmod 600 "$MS_AGE_PUB"
+  ok "Encryption ready. Public key stored: $MS_AGE_PUB (it can only lock backups, not open them)."
+}
+
+# meta values restored together with a component
+backup_meta() {
+  local k
+  for k in PUBLIC_IP LE_EMAIL DOMAIN_jitsi DOMAIN_owncloud JITSI_JVB_PORT OC_MAX_UPLOAD OVPN_PORT OVPN_PROTO WG_PORT; do
+    printf '%s=%s\n' "$k" "$(state_get "$k")"
   done
 }
 
-menu_certs() {
-  command -v certbot >/dev/null || { warn "certbot is not installed yet (Stage 3)."; pause; return; }
-  local c d
-  while true; do
-    title "Certificates"
-    for d in /etc/letsencrypt/live/*/; do [[ -d "$d" ]] || continue; d="$(basename "$d")"; [[ "$d" == README ]] && continue; printf '   • %-40s %s days left\n' "$d" "$(cert_days_left "$d")"; done
-    cat <<'EOF'
-  1) Full certificate details   3) Renewal test (dry-run)
-  2) Renew now                  4) Add a certificate for a new subdomain
-  0) Back
-EOF
-    read -r -p "  Choose: " c || return
-    case "$c" in
-      1) certbot certificates; pause ;;
-      2) run "Renewing certificates" certbot renew && nginx_reload; pause ;;
-      3) certbot renew --dry-run; pause ;;
-      4) ask d "Subdomain (FQDN)"; valid_domain "$d" && ensure_cert "$d"; pause ;;
-      0|b|q) return ;;
-    esac
-  done
+# backup_component comp → writes <time>-<comp>.tar.gz.age into $MS_BKP
+backup_component() {
+  local s="$1" ts tmp out paths=() vol
+  ts="$(date +%Y%m%d-%H%M%S)"; out="$MS_BKP/$ts-$s.tar.gz.age"
+  tmp="$(mktemp -d -p /dev/shm ms-bkp.XXXXXX 2>/dev/null || mktemp -d)"; chmod 700 "$tmp"
+  backup_meta >"$tmp/meta.conf"
+  case "$s" in
+    jitsi)    paths=("$MS_OPT/jitsi") ;;
+    owncloud)
+      occ maintenance:mode --on >>"$MS_LOG" 2>&1
+      # shellcheck disable=SC2016  # expanded inside the container
+      compose owncloud exec -T mariadb sh -c 'mariadb-dump --single-transaction -u root -p"$MYSQL_ROOT_PASSWORD" owncloud' >"$tmp/owncloud.sql" 2>>"$MS_LOG" \
+        || { occ maintenance:mode --off >>"$MS_LOG" 2>&1; rm -rf "$tmp"; err "Database dump failed."; return 1; }
+      compose owncloud cp owncloud:/mnt/data/config "$tmp/config" >>"$MS_LOG" 2>&1
+      occ maintenance:mode --off >>"$MS_LOG" 2>&1
+      paths=("$MS_OPT/owncloud/.env" "$MS_OPT/owncloud/docker-compose.yml")
+      if [[ "$(state_get BKP_OC_FILES)" == 1 ]]; then
+        vol="$(docker volume inspect ms-owncloud_files -f '{{.Mountpoint}}' 2>/dev/null)"
+        [[ -d "$vol/files" ]] && paths+=("$vol/files")
+      fi ;;
+    openvpn)  paths=(/etc/openvpn "$MS_OVPN_CLIENTS") ;;
+    wireguard) paths=(/etc/wireguard "$MS_WG_CLIENTS") ;;
+    state)    paths=("$MS_STATE" "$MS_GATES" /etc/letsencrypt) ;;
+  esac
+  local existing=() p; for p in "${paths[@]}"; do [[ -e "$p" ]] && existing+=("$p"); done
+  if tar -czf - -C "$tmp" . "${existing[@]}" 2>>"$MS_LOG" | age -r "$(cat "$MS_AGE_PUB")" -o "$out" 2>>"$MS_LOG"; then
+    chmod 600 "$out"; rm -rf "$tmp"
+    ls -1t "$MS_BKP"/*-"$s".tar.gz.age 2>/dev/null | tail -n +"$(( $(backup_keep) + 1 ))" | xargs -r rm -f
+    ok "Backed up ${STAGE_TITLE[$s]:-settings} → $(basename "$out") ($(du -h "$out" | cut -f1))"
+  else
+    rm -rf "$tmp" "$out"; err "Backup of $s failed."; alert "Backup of $s failed"; return 1
+  fi
+}
+backup_all() {
+  backup_ready || { err "Set up encryption first (Backups › 1)."; return 1; }
+  mkdir -p "$MS_BKP"; chmod 700 "$MS_BKP"
+  local s rc=0
+  for s in "${APPS[@]}"; do app_installed "$s" && { backup_component "$s" || rc=1; }; done
+  backup_component state || rc=1
+  return $rc
 }
 
-menu_harden() {
-  local c
-  while true; do
-    title "Hardening & SSH"
-    if gate_ok harden; then if verify_harden; then ok "$VERIFY_MSG"; else warn "$VERIFY_MSG"; fi; fi
-    printf '  SSH: port %s · password login %s · root %s\n' "$(ssh_port)" \
-      "$(sshd -T 2>/dev/null | awk '$1=="passwordauthentication"{print $2}')" "$(sshd -T 2>/dev/null | awk '$1=="permitrootlogin"{print $2}')"
-    printf '  Docker/UFW leak fix: %s · auto-updates: %s\n' "$(docker_ufw_fix_present && echo on || echo off)" "$(systemctl is-enabled unattended-upgrades 2>/dev/null || echo off)"
-    cat <<'EOF'
-  1) Re-run SSH hardening (port, key-only)    3) Automatic security updates
-  2) Re-apply Docker/UFW leak fix             4) Run the Hardening stage again
-  0) Back
+# ---- daily schedule (systemd timer runs: master_script.sh --backup) ----------
+install_self() { mkdir -p "$MS_OPT"; [[ "$MS_SCRIPT_PATH" -ef "$MS_SELF" ]] || cp -f "$MS_SCRIPT_PATH" "$MS_SELF" 2>/dev/null; chmod 700 "$MS_SELF" 2>/dev/null || true; }
+backup_schedule() {   # backup_schedule on|off [HH:MM]
+  if [[ "$1" == on ]]; then
+    install_self
+    cat >/etc/systemd/system/ms-backup.service <<EOF
+[Unit]
+Description=master_script encrypted backup
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash $MS_SELF --backup
 EOF
-    read -r -p "  Choose: " c || return
-    case "$c" in
-      1) gate_ok harden && harden_ssh; pause ;;
-      2) docker_ufw_fix_apply && state_set DOCKER_UFW_FIX 1 && ok "Applied."; pause ;;
-      3) harden_unattended; pause ;;
-      4) run_stage harden; pause ;;
-      0|b|q) return ;;
-    esac
-  done
+    cat >/etc/systemd/system/ms-backup.timer <<EOF
+[Unit]
+Description=master_script daily encrypted backup
+[Timer]
+OnCalendar=*-*-* ${2:-03:30}:00
+Persistent=true
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload; systemctl enable --now ms-backup.timer >>"$MS_LOG" 2>&1
+    state_set BKP_DAILY "${2:-03:30}"; ok "Daily backup at ${2:-03:30}, keeping $(backup_keep) per component."
+  else
+    systemctl disable --now ms-backup.timer >>"$MS_LOG" 2>&1
+    rm -f /etc/systemd/system/ms-backup.timer /etc/systemd/system/ms-backup.service; systemctl daemon-reload 2>/dev/null
+    state_del BKP_DAILY; ok "Daily backups turned off."
+  fi
 }
 
-view_log() {
-  if command -v less >/dev/null && [[ -t 1 ]]; then less -R +G "$MS_LOG"; else tail -n 80 "$MS_LOG"; pause; fi
+# ---- restore -------------------------------------------------------------------
+# restore_extract file → asks for the private key (memory only), decrypts into /dev/shm
+RESTORE_DIR=""
+restore_extract() {
+  local f="$1" key
+  read -r -s -p "  Paste your PRIVATE backup key (AGE-SECRET-KEY-…, input hidden; 0 = back): " key; echo
+  [[ -z "$key" || "$key" == 0 ]] && return 1
+  [[ "$key" == AGE-SECRET-KEY-* ]] || { err "That is not an age private key."; return 1; }
+  RESTORE_DIR="$(mktemp -d -p /dev/shm ms-restore.XXXXXX 2>/dev/null || mktemp -d)"; chmod 700 "$RESTORE_DIR"
+  if age -d -i <(printf '%s\n' "$key") "$f" 2>>"$MS_LOG" | tar -xzf - -C "$RESTORE_DIR" 2>>"$MS_LOG"; then
+    key=""; ok "Backup decrypted (in memory)."; return 0
+  fi
+  key=""; rm -rf "$RESTORE_DIR"; RESTORE_DIR=""; err "Could not decrypt — wrong key or damaged file."; return 1
+}
+restore_meta() { local k v; while IFS='=' read -r k v; do [[ -n "$v" && "$k" =~ ^[A-Za-z_]+$ ]] && state_set "$k" "$v"; done <"$RESTORE_DIR/meta.conf"; }
+rpath() { echo "$RESTORE_DIR${1}"; }    # path inside the extracted backup
+
+restore_component() {   # restore_component comp file
+  local s="$1" f="$2" d port
+  restore_extract "$f" || return 1
+  restore_meta
+  case "$s" in
+    jitsi)
+      { preflight && ensure_docker && ensure_proxy; } || { rm -rf "$RESTORE_DIR"; return 1; }
+      [[ -f "$MS_OPT/jitsi/docker-compose.yml" ]] && compose jitsi down >>"$MS_LOG" 2>&1
+      mkdir -p "$MS_OPT"; rm -rf "${MS_OPT:?}/jitsi"; cp -a "$(rpath "$MS_OPT/jitsi")" "$MS_OPT/jitsi"
+      d="$(state_get DOMAIN_jitsi)"; port="$(state_get JITSI_JVB_PORT)"; port="${port:-10000}"
+      ensure_cert "$d" || true
+      run "Starting Jitsi" compose jitsi up -d
+      port_claim jitsi "$port/udp 8000/tcp"; ufw_has jitsi || ufw_open jitsi "$port" udp
+      [[ "$(state_get DOCKER_UFW_FIX)" == 1 ]] && ufw_route_open jitsi "$port" udp
+      nginx_site jitsi "$d" 8000 16m
+      wait_until 120 "Waiting for Jitsi" test "$(http_code "$d")" = 200 || true ;;
+    owncloud)
+      { preflight && ensure_docker && ensure_proxy; } || { rm -rf "$RESTORE_DIR"; return 1; }
+      [[ -f "$MS_OPT/owncloud/docker-compose.yml" ]] && compose owncloud down >>"$MS_LOG" 2>&1
+      mkdir -p "$MS_OPT/owncloud"; chmod 700 "$MS_OPT/owncloud"
+      cp -a "$(rpath "$MS_OPT/owncloud/.env")" "$(rpath "$MS_OPT/owncloud/docker-compose.yml")" "$MS_OPT/owncloud/"
+      d="$(state_get DOMAIN_owncloud)"; ensure_cert "$d" || true
+      run "Starting the database" compose owncloud up -d mariadb redis
+      wait_until 120 "Waiting for the database" compose owncloud exec -T mariadb healthcheck.sh --connect
+      run "Restoring the database" bash -c "cd '$MS_OPT/owncloud' && docker compose -p ms-owncloud exec -T mariadb sh -c 'mariadb -u root -p\"\$MYSQL_ROOT_PASSWORD\" owncloud' <'$RESTORE_DIR/owncloud.sql'"
+      # put the old config (and files) into the data volume BEFORE ownCloud starts
+      run "Preparing the ownCloud container" compose owncloud create owncloud
+      local vol stage; vol="$(docker volume inspect ms-owncloud_files -f '{{.Mountpoint}}' 2>/dev/null)"
+      stage="$RESTORE_DIR/_data"; mkdir -p "$stage/files"
+      [[ -d "$RESTORE_DIR/config" ]] && cp -a "$RESTORE_DIR/config" "$stage/config"
+      [[ -n "$vol" && -d "$(rpath "$vol/files")" ]] && cp -a "$(rpath "$vol/files")/." "$stage/files/"
+      touch "$stage/files/.ocdata"; chown -R 33:33 "$stage"
+      run "Restoring ownCloud config and files" compose owncloud cp -a "$stage/." owncloud:/mnt/data/
+      run "Starting ownCloud" compose owncloud up -d
+      wait_until 300 "Waiting for ownCloud" oc_installed || true
+      occ maintenance:mode --off >>"$MS_LOG" 2>&1; occ files:scan --all >>"$MS_LOG" 2>&1 || true
+      local up; up="$(state_get OC_MAX_UPLOAD)"; nginx_site owncloud "$d" 8080 "${up:-10G}"; port_claim owncloud "8080/tcp"
+      command -v fail2ban-client >/dev/null && { f2b_write_owncloud; f2b_reload || true; } ;;
+    openvpn)
+      preflight || { rm -rf "$RESTORE_DIR"; return 1; }
+      port="$(state_get OVPN_PORT)"; local proto; proto="$(state_get OVPN_PROTO)"
+      if [[ ! -f /etc/openvpn/server/server.conf ]]; then
+        mkdir -p "$MS_OPT/openvpn"; fetch_pinned angristan/openvpn-install "$PIN_OVPN_COMMIT" openvpn-install.sh "$OVPN_SCRIPT" || { rm -rf "$RESTORE_DIR"; return 1; }
+        run "Installing OpenVPN" ovpn install --port "${port:-1194}" --protocol "${proto:-udp}" --endpoint "$(public_ip)" --no-client || { rm -rf "$RESTORE_DIR"; return 1; }
+      fi
+      systemctl stop openvpn-server@server >>"$MS_LOG" 2>&1
+      rm -rf /etc/openvpn; cp -a "$(rpath /etc/openvpn)" /etc/openvpn
+      mkdir -p "$MS_OVPN_CLIENTS"; cp -a "$(rpath "$MS_OVPN_CLIENTS")/." "$MS_OVPN_CLIENTS/" 2>/dev/null
+      run "Starting OpenVPN" systemctl restart openvpn-server@server
+      port_claim openvpn "${port:-1194}/${proto:-udp}"; ufw_has openvpn || ufw_open openvpn "${port:-1194}" "${proto:-udp}"; vpn_forwarding_sync ;;
+    wireguard)
+      preflight || { rm -rf "$RESTORE_DIR"; return 1; }
+      port="$(state_get WG_PORT)"
+      if [[ ! -f /etc/wireguard/params ]]; then
+        mkdir -p "$MS_OPT/wg"; fetch_pinned angristan/wireguard-install "$PIN_WG_COMMIT" wireguard-install.sh "$WG_SCRIPT" || { rm -rf "$RESTORE_DIR"; return 1; }
+        run "Installing WireGuard" wgi install --endpoint "$(public_ip)" --port "${port:-51820}" --no-client || { rm -rf "$RESTORE_DIR"; return 1; }
+      fi
+      systemctl stop "wg-quick@$(wg_nic)" >>"$MS_LOG" 2>&1
+      rm -rf /etc/wireguard; cp -a "$(rpath /etc/wireguard)" /etc/wireguard
+      mkdir -p "$MS_WG_CLIENTS"; cp -a "$(rpath "$MS_WG_CLIENTS")/." "$MS_WG_CLIENTS/" 2>/dev/null
+      run "Starting WireGuard" systemctl restart "wg-quick@$(wg_nic)"
+      port_claim wireguard "${port:-51820}/udp"; ufw_has wireguard || ufw_open wireguard "${port:-51820}" udp; vpn_forwarding_sync ;;
+    state)
+      cp -a "$(rpath "$MS_STATE")" "$MS_STATE" 2>/dev/null
+      [[ -d "$(rpath /etc/letsencrypt)" ]] && { mkdir -p /etc/letsencrypt; cp -a "$(rpath /etc/letsencrypt)/." /etc/letsencrypt/; } ;;
+  esac
+  rm -rf "$RESTORE_DIR"; RESTORE_DIR=""
+  if [[ "$s" != state ]]; then
+    if "verify_$s"; then gate_pass "$s"; else gate_fail "$s" "$VERIFY_MSG"; return 1; fi
+  else ok "Settings and certificates restored."; fi
+}
+
+menu_backups() {
+  local c files f i s n t
+  while true; do
+    title "Backups & restore"
+    if backup_ready; then ok "Encryption ready · daily: $(state_get BKP_DAILY || true)${C_D}$( [[ -z "$(state_get BKP_DAILY)" ]] && echo off )${C_0} · keep $(backup_keep) · ownCloud user files: $( [[ "$(state_get BKP_OC_FILES)" == 1 ]] && echo included || echo not included )"
+    else warn "Not set up yet: choose 1) first."; fi
+    echo "    1) Set up encryption (create key pair)"
+    echo "    2) Back up now (all installed components)"
+    echo "    3) Daily automatic backups on / off"
+    echo "    4) List backups"
+    echo "    5) Restore a component"
+    echo "    6) Settings: how many to keep · include ownCloud user files"
+    echo "    0) Back"
+    choose c 6
+    case "$c" in
+      1) backup_setup; pause ;;
+      2) backup_all; pause ;;
+      3) backup_ready || { warn "Set up encryption first."; pause; continue; }
+         if [[ -n "$(state_get BKP_DAILY)" ]]; then yn "" "Turn daily backups OFF?" no && backup_schedule off
+         else t="03:30"; ask t "" "Daily backup time (HH:MM)" "03:30" || { continue; }
+              [[ "$t" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || t="03:30"; backup_schedule on "$t"; fi; pause ;;
+      4) ls -1t "$MS_BKP"/*.tar.gz.age 2>/dev/null | while read -r f; do printf '    %s  %s\n' "$(du -h "$f" | cut -f1)" "$(basename "$f")"; done; [[ -z "$(ls -A "$MS_BKP" 2>/dev/null)" ]] && echo "    (none)"; pause ;;
+      5) mapfile -t files < <(ls -1t "$MS_BKP"/*.tar.gz.age 2>/dev/null)
+         (( ${#files[@]} == 0 )) && { info "No backups yet."; pause; continue; }
+         for i in "${!files[@]}"; do printf '    %d) %s\n' $((i+1)) "$(basename "${files[$i]}")"; done; echo "    0) Back"
+         choose n "${#files[@]}" "Backup to restore"; (( n == 0 )) && continue
+         f="${files[$((n-1))]}"; s="$(basename "$f" .tar.gz.age)"; s="${s##*-}"
+         warn "This replaces the current ${STAGE_TITLE[$s]:-settings} with the backup."
+         yn "" "Restore ${STAGE_TITLE[$s]:-settings} from $(basename "$f")?" no || continue
+         restore_component "$s" "$f"; pause ;;
+      6) n="$(backup_keep)"; ask n "" "Backups to keep per component" "$n" && [[ "$n" =~ ^[0-9]+$ ]] && (( n > 0 )) && state_set BKP_KEEP "$n"
+         if yn "" "Include ownCloud user files in backups (can be large)?" no "database + config are always included"; then state_set BKP_OC_FILES 1; else state_set BKP_OC_FILES 0; fi; pause ;;
+      0) return ;;
+    esac
+  done
 }
 
 # =============================================================================
@@ -1773,9 +1838,9 @@ log_src() {
     script)   echo "file|$MS_LOG|master_script" ;;
     jitsi)    echo "docker|jitsi|Jitsi containers" ;;
     owncloud) echo "docker|owncloud|ownCloud containers"; echo "ocfile|owncloud|ownCloud application log (owncloud.log)" ;;
-    wireguard) echo "docker|wireguard|wg-easy container" ;;
+    wireguard) echo "journal|wg-quick@$(wg_nic)|WireGuard interface"; echo "file|$MS_OPT/wg/wireguard-install.log|WireGuard installer" ;;
     openvpn)  echo "journal|openvpn-server@server|OpenVPN service"; echo "file|/var/log/openvpn/status.log|OpenVPN connected clients"; echo "file|$MS_OPT/openvpn/openvpn-install.log|OpenVPN installer" ;;
-    nginx)    local f; for f in /var/log/nginx/ms-*.log /var/log/nginx/error.log; do [[ -f "$f" ]] && echo "file|$f|$(basename "$f")"; done ;;
+    nginx)    local f; for f in /var/log/nginx/ms-*.error.log /var/log/nginx/error.log; do [[ -f "$f" ]] && echo "file|$f|$(basename "$f")"; done ;;
     fail2ban) echo "file|/var/log/fail2ban.log|fail2ban" ;;
     ufw)      if [[ -f /var/log/ufw.log ]]; then echo "file|/var/log/ufw.log|UFW"; else echo "kgrep|UFW|UFW (kernel log)"; fi
               echo "kgrep|UFW DOCKER BLOCK|Blocked by Docker/UFW fix" ;;
@@ -1820,25 +1885,27 @@ log_pick() {
   (( ${#srcs[@]} == 0 )) && { no_log "No logs found for this component yet."; return; }
   if (( ${#srcs[@]} == 1 )); then line="${srcs[0]}"
   else
-    echo; for i in "${!srcs[@]}"; do printf '   %d) %s\n' $((i+1)) "${srcs[$i]##*|}"; done; echo "   0) Back"
-    read -r -p "  Which log: " c || return
-    [[ "$c" =~ ^[0-9]+$ ]] && (( c >= 1 && c <= ${#srcs[@]} )) || return
+    echo; for i in "${!srcs[@]}"; do printf '    %d) %s\n' $((i+1)) "${srcs[$i]##*|}"; done; echo "    0) Back"
+    choose c "${#srcs[@]}" "Which log"; (( c == 0 )) && return
     line="${srcs[$((c-1))]}"
   fi
-  echo "   ${C_BOLD}v${C_0}) view last lines   ${C_BOLD}f${C_0}) follow live   ${C_BOLD}0${C_0}) back"
-  read -r -p "  Choose [v/f/0]: " mode || return
+  IFS='|' read -r kind tgt _ <<<"$line"
+  echo "    1) View the last lines $STAR"
+  echo "    2) Follow live (Ctrl+C returns here)"
+  echo "    0) Back"
+  choose mode 2
   case "$mode" in
-    v|V|"") ask n "How many lines" "$LOG_LINES"; [[ "$n" =~ ^[0-9]+$ ]] || n=$LOG_LINES
-            IFS='|' read -r kind tgt _ <<<"$line"; log_show "$kind" "$tgt" view "$n" ;;
-    f|F)    IFS='|' read -r kind tgt _ <<<"$line"; log_show "$kind" "$tgt" follow ;;
+    1) n="$LOG_LINES"; ask n "" "How many lines" "$LOG_LINES" || return; [[ "$n" =~ ^[0-9]+$ ]] || n=$LOG_LINES
+       log_show "$kind" "$tgt" view "$n" ;;
+    2) log_show "$kind" "$tgt" follow ;;
   esac
 }
 
 # log_search → one word or IP across every log (files, journal, containers)
 log_search() {
   local term days f s out
-  ask term "Search for (text or IP, case-insensitive)"; [[ -z "$term" ]] && return
-  ask days "Search the systemd journal for the last N days" "7"; [[ "$days" =~ ^[0-9]+$ ]] || days=7
+  ask term "" "Search for (text or IP, case-insensitive)" || return; [[ -z "$term" ]] && return
+  days=3; [[ "$days" =~ ^[0-9]+$ ]] || days=3
   {
     printf '=== Search for "%s" — %s ===\n' "$term" "$(date '+%F %T')"
     for f in "$MS_LOG" /var/log/nginx/*.log /var/log/fail2ban.log /var/log/ufw.log /var/log/auth.log \
@@ -1865,75 +1932,690 @@ log_search() {
 menu_logs() {
   local c
   while true; do
-    title "Logs"
+    title "Logs (kept 3 days · no visitor access logs)"
     cat <<'EOF'
-   1) master_script (every run of this script)   7) fail2ban (bans / unbans)
-   2) Jitsi Meet containers                      8) UFW firewall + Docker blocks
-   3) ownCloud containers + owncloud.log         9) SSH logins
-   4) WireGuard (wg-easy) container             10) Certificates (certbot)
-   5) OpenVPN service + connected clients       11) Security updates
-   6) Nginx (per site access / error)
-   s) Search all logs for a word or IP           0) Back
+    1) master_script (every run of this script)    7) fail2ban (bans / unbans)
+    2) Jitsi Meet containers                       8) UFW firewall + Docker blocks
+    3) ownCloud containers + owncloud.log          9) SSH logins
+    4) OpenVPN service + connected clients        10) Certificates (certbot)
+    5) WireGuard interface + installer            11) Security updates
+    6) Nginx errors (per site)                    12) Search all logs for a word or IP
+    0) Back
 EOF
-    read -r -p "  Choose: " c || return
+    choose c 12
     case "$c" in
-      1) log_pick script ;;  2) log_pick jitsi ;;  3) log_pick owncloud ;;  4) log_pick wireguard ;;
-      5) log_pick openvpn ;; 6) log_pick nginx ;;  7) log_pick fail2ban ;;  8) log_pick ufw ;;
-      9) log_pick ssh ;;    10) log_pick certs ;; 11) log_pick updates ;;
-      s|S) log_search ;;
-      0|b|q) return ;;
+      1) log_pick script ;;  2) log_pick jitsi ;;  3) log_pick owncloud ;;  4) log_pick openvpn ;;
+      5) log_pick wireguard ;; 6) log_pick nginx ;; 7) log_pick fail2ban ;; 8) log_pick ufw ;;
+      9) log_pick ssh ;;    10) log_pick certs ;; 11) log_pick updates ;; 12) log_search ;;
+      0) return ;;
     esac
   done
 }
 
 # =============================================================================
-#  UNINSTALL ONE COMPONENT (others untouched)
+#  TOOLS — report, cleanup, self-healing, upgrade check, answers file, wipe traces
 # =============================================================================
-uninstall_component() {
-  local s="$1" deldata="$2" d
-  d="$(state_get "DOMAIN_$s")"
-  case "$s" in
-    jitsi|owncloud|wireguard)
-      if [[ -f "$MS_OPT/$s/docker-compose.yml" ]]; then
-        if [[ "$deldata" == 1 ]]; then run "Removing $s containers, volumes and images" compose "$s" down -v --rmi all --remove-orphans
-        else run "Removing $s containers (data volumes kept)" compose "$s" down --remove-orphans; fi
-      fi
-      nginx_site_remove "$s"
-      [[ "$deldata" == 1 ]] && rm -rf "${MS_OPT:?}/$s"
-      ;;
-    openvpn)
-      if [[ -f /etc/openvpn/server/server.conf ]]; then
-        [[ -f "$OVPN_SCRIPT" ]] || curl -fsSL -o "$OVPN_SCRIPT" https://raw.githubusercontent.com/angristan/openvpn-install/master/openvpn-install.sh
-        run "Uninstalling OpenVPN" ovpn uninstall --force
-      fi
-      [[ "$deldata" == 1 ]] && rm -rf "$MS_OVPN_CLIENTS" "${MS_OPT:?}/openvpn"
-      ;;
-  esac
-  ufw_close "$s"
-  [[ -f "$F2B_DIR/ms-$s.conf" ]] && { rm -f "$F2B_DIR/ms-$s.conf"; f2b_reload; }
-  port_release "$s"; gate_clear "$s"; state_del "SKIP_$s"
-  [[ "$s" == openvpn || "$s" == wireguard ]] && vpn_forwarding_sync
-  if [[ -n "$d" ]] && ask_yn "Also delete the certificate for $d?" N; then cert_remove "$d"; state_del "DOMAIN_$s"; fi
-}
-menu_uninstall() {
-  local c s list=() i=1 dd=0
-  title "Uninstall one component"
+server_report() {   # screen only; nothing is written to disk
+  local s d
+  title "Server report  ($(date '+%F %H:%M'))"
+  local pip; pip="$(public_ip)"
+  printf '  Ubuntu %s · public IP %s · SSH port %s\n' "$(os_version)" "${pip:-not set yet}" "$(ssh_port)"
+  echo
   for s in "${APPS[@]}"; do
-    if gate_ok "$s" || [[ -d "$MS_OPT/$s" ]] || [[ "$s" == openvpn && -f /etc/openvpn/server/server.conf ]]; then list+=("$s"); printf '  %d) %s\n' "$i" "${STAGE_TITLE[$s]}"; i=$((i+1)); fi
+    app_installed "$s" || { printf '  %-10s not installed\n' "${STAGE_TITLE[$s]}"; continue; }
+    d="$(state_get "DOMAIN_$s")"
+    printf '  %s%-10s%s ' "$C_BOLD" "${STAGE_TITLE[$s]}" "$C_0"
+    if "verify_$s"; then printf '%s✅%s %s\n' "$C_G" "$C_0" "$VERIFY_MSG"; else printf '%s⚠%s  %s\n' "$C_Y" "$C_0" "$VERIFY_MSG"; fi
+    [[ -n "$d" ]] && printf '             URL https://%s · certificate %s days\n' "$d" "$(cert_days_left "$d")"
+    printf '             ports %s\n' "$(state_get "PORT_$s")"
+    case "$s" in
+      jitsi)     printf '             users %s · files %s\n' "$(find "$(jitsi_accounts_dir)" -name '*.dat' 2>/dev/null | wc -l)" "$MS_OPT/jitsi" ;;
+      owncloud)  printf '             users %s · files %s\n' "$(occ user:list 2>/dev/null | grep -c '^  - ')" "$MS_OPT/owncloud (data in Docker volume ms-owncloud_files)" ;;
+      openvpn)   printf '             client profiles %s\n' "$MS_OVPN_CLIENTS" ;;
+      wireguard) printf '             client configs %s\n' "$MS_WG_CLIENTS" ;;
+    esac
   done
-  (( ${#list[@]} == 0 )) && { info "No app component is installed."; pause; return; }
-  echo "  0) Back"; read -r -p "  Choose: " c || return
-  [[ "$c" =~ ^[0-9]+$ ]] && (( c >= 1 && c <= ${#list[@]} )) || return
-  s="${list[$((c-1))]}"
-  echo; warn "This removes ${C_BOLD}${STAGE_TITLE[$s]}${C_0}: its containers/service, Nginx site, firewall rules (ms:$s) and gate."
-  echo "    Docker, Nginx, certbot, UFW, fail2ban and every other component stay as they are."
-  ask_yn "Also delete its DATA (volumes, config, VPN profiles)? This cannot be undone" N && dd=1
-  confirm_name "$s" || { pause; return; }
-  uninstall_component "$s" "$dd"
+  echo
+  printf '  Firewall: %s · rules: %s\n' "$(ufw_active && echo on || echo off)" "$(ufw show added 2>/dev/null | grep -c "'ms:")"
+  printf '  fail2ban: %s\n' "$(f2b_summary)"
+  printf '  Backups: %s · %s file(s) in %s\n' "$(backup_ready && echo 'encrypted' || echo 'not set up')" "$(ls -1 "$MS_BKP"/*.age 2>/dev/null | wc -l)" "$MS_BKP"
+  printf '  Self-healing: %s · alerts: %s\n' "$( [[ "$(state_get HEAL)" == 1 ]] && echo on || echo off)" "$(alerts_count)"
+  printf '  Disk free on /: %s\n' "$(df -h --output=avail / | tail -n1 | tr -d ' ')"
+}
+
+cleanup_menu() {
+  local c
+  title "Disk usage & Docker cleanup"
+  df -h / | sed 's/^/  /'
+  docker_ok && { echo; docker system df 2>/dev/null | sed 's/^/  /'; }
+  echo
+  echo "    1) Remove unused Docker images (not used by any container)"
+  echo "    2) Remove stopped containers and build cache"
+  echo "    3) Remove old package files (apt clean / autoremove)"
+  echo "    0) Back"
+  choose c 3
+  case "$c" in
+    1) docker_ok && run "Removing unused images" docker image prune -a -f ;;
+    2) docker_ok && { run "Removing stopped containers" docker container prune -f; run "Removing build cache" docker builder prune -f; } ;;
+    3) run "Cleaning package files" bash -c 'apt-get -y -q autoremove && apt-get -q clean' ;;
+  esac
+}
+
+# ---- self-healing (systemd timer runs: master_script.sh --heal every 5 min) --
+heal_once() {   # restarts what stopped; raises local alerts; nothing leaves the server
+  local s d days banned today; today="$(date +%F)"
+  _once() { grep -qF "$today" "$MS_ALERTS" 2>/dev/null && grep -F "$today" "$MS_ALERTS" | grep -qF "$1" && return 0; alert "$1"; }
+  if [[ -f /etc/nginx/sites-available/ms-00-default.conf ]] && ! systemctl is-active --quiet nginx; then
+    if systemctl restart nginx >>"$MS_LOG" 2>&1; then log "HEAL  restarted nginx"; else _once "Web proxy (nginx) is down and could not be restarted"; fi
+  fi
+  if gate_ok base && ! docker_ok; then systemctl restart docker >>"$MS_LOG" 2>&1 && log "HEAL  restarted docker"; fi
+  for s in "${APPS[@]}"; do
+    app_installed "$s" || continue
+    "verify_$s" && continue
+    case "$s" in
+      jitsi|owncloud) compose "$s" up -d >>"$MS_LOG" 2>&1 ;;
+      openvpn)        systemctl restart openvpn-server@server >>"$MS_LOG" 2>&1 ;;
+      wireguard)      systemctl restart "wg-quick@$(wg_nic)" >>"$MS_LOG" 2>&1 ;;
+    esac
+    local i=0; until "verify_$s" || (( i >= 150 )); do sleep 10; i=$((i+10)); done   # slow starters (ownCloud) get up to 2.5 min
+    if "verify_$s"; then log "HEAL  restarted $s"; _once "${STAGE_TITLE[$s]} had stopped and was restarted"
+    else _once "${STAGE_TITLE[$s]} is down: $VERIFY_MSG"; fi
+  done
+  for s in "${WEB_APPS[@]}"; do
+    d="$(state_get "DOMAIN_$s")"; [[ -z "$d" ]] && continue
+    days="$(cert_days_left "$d")"; [[ -n "$days" ]] && (( days < 14 )) && _once "Certificate for $d expires in $days days"
+  done
+  if command -v fail2ban-client >/dev/null; then
+    banned=0; for s in $(f2b_jails); do banned=$(( banned + $(fail2ban-client status "$s" 2>/dev/null | sed -n 's/.*Currently banned:[[:space:]]*//p' | tr -dc '0-9' || echo 0) )); done
+    (( banned > 50 )) && _once "Ban storm: $banned IPs currently banned"
+  fi
+  return 0
+}
+heal_schedule() {   # heal_schedule on|off
+  if [[ "$1" == on ]]; then
+    install_self
+    printf '[Unit]\nDescription=master_script self-healing check\n[Service]\nType=oneshot\nExecStart=/usr/bin/env bash %s --heal\n' "$MS_SELF" >/etc/systemd/system/ms-heal.service
+    printf '[Unit]\nDescription=master_script self-healing every 5 minutes\n[Timer]\nOnBootSec=3min\nOnUnitActiveSec=5min\n[Install]\nWantedBy=timers.target\n' >/etc/systemd/system/ms-heal.timer
+    systemctl daemon-reload; systemctl enable --now ms-heal.timer >>"$MS_LOG" 2>&1
+    motd_install; state_set HEAL 1; ok "Self-healing on (every 5 minutes)."
+  else
+    systemctl disable --now ms-heal.timer >>"$MS_LOG" 2>&1
+    rm -f /etc/systemd/system/ms-heal.timer /etc/systemd/system/ms-heal.service; systemctl daemon-reload 2>/dev/null
+    state_set HEAL 0; ok "Self-healing off."
+  fi
+}
+motd_install() {   # local alerts shown when you log in over SSH
+  [[ -d /etc/update-motd.d ]] || return 0
+  cat >/etc/update-motd.d/99-master-script <<EOF
+#!/bin/sh
+# managed by master_script — local alerts only
+f="$MS_ALERTS"
+[ -s "\$f" ] || exit 0
+echo ""
+echo " master_script: \$(wc -l <"\$f") alert(s) — run: sudo bash master_script.sh (Tools › Alerts)"
+tail -n 3 "\$f" | sed 's/^/   /'
+EOF
+  chmod 755 /etc/update-motd.d/99-master-script
+}
+alerts_menu() {
+  local c
+  title "Alerts (local only)"
+  if [[ -s "$MS_ALERTS" ]]; then tail -n 30 "$MS_ALERTS" | sed 's/^/  /'; else echo "  No alerts."; fi
+  echo; echo "    1) Clear all alerts"; echo "    0) Back"
+  choose c 1; [[ "$c" == 1 ]] && { : >"$MS_ALERTS"; ok "Alerts cleared."; }
+}
+
+upgrade_check() {
+  title "Upgrade check"
+  info "Looking up the newest upstream versions…"
+  local j o
+  j="$(latest_gh_tag jitsi/docker-jitsi-meet '^stable-[0-9]+(-[0-9]+)?$')"; o="$(latest_oc_tag)"
+  printf '  %-10s installed/pinned %-16s newest %s\n' "Jitsi" "$(cat "$MS_OPT/jitsi/.ms-release" 2>/dev/null || echo "$PIN_JITSI")" "${j:-?}"
+  printf '  %-10s installed/pinned %-16s newest %s\n' "ownCloud" "$(get_env "$MS_OPT/owncloud/.env" OWNCLOUD_VERSION || echo "$PIN_OWNCLOUD")" "${o:-?}"
+  printf '  %-10s %s\n' "OpenVPN" "server software updates come with automatic security updates"
+  printf '  %-10s %s\n' "WireGuard" "kernel module + tools update with automatic security updates"
+  echo; echo "  To move to a newer version: open the component › 7) Upgrade (takes a backup first)."
+}
+
+export_answers() {
+  local f="/root/master_script.answers" s
+  ask f "" "Save answers file to" "$f" || return 0
+  {
+    echo "# master_script answers file — use: sudo bash master_script.sh --config $f"
+    echo "# Passwords are NOT included; they are asked (or generated) when missing."
+    printf 'COMPONENTS="%s"\n' "$(for s in "${APPS[@]}"; do app_installed "$s" && printf '%s ' "$s"; done)"
+    printf 'SECURE=%s\n' "$(gate_ok harden && echo yes || echo no)"
+    printf 'LE_EMAIL=%s\n' "$(state_get LE_EMAIL)"
+    printf 'JITSI_DOMAIN=%s\nJITSI_PORT=%s\nJITSI_ADMIN=admin\nJITSI_GUESTS=%s\n' "$(state_get DOMAIN_jitsi)" "$(state_get JITSI_JVB_PORT)" "$(get_env "$MS_OPT/jitsi/.env" ENABLE_GUESTS)"
+    printf 'OWNCLOUD_DOMAIN=%s\nOWNCLOUD_ADMIN=%s\nOWNCLOUD_MAX_UPLOAD=%s\nOWNCLOUD_TOTP=yes\n' "$(state_get DOMAIN_owncloud)" "$(get_env "$MS_OPT/owncloud/.env" ADMIN_USERNAME)" "$(state_get OC_MAX_UPLOAD)"
+    printf 'OPENVPN_PROTOCOL=%s\nOPENVPN_PORT=%s\nOPENVPN_DNS=cloudflare\nOPENVPN_CLIENT=client1\nOPENVPN_CLIENT_PASSWORD=no\n' "$(state_get OVPN_PROTO)" "$(state_get OVPN_PORT)"
+    printf 'WIREGUARD_PORT=%s\nWIREGUARD_DNS=cloudflare\nWIREGUARD_CLIENT=client1\n' "$(state_get WG_PORT)"
+  } >"$f"; chmod 600 "$f"
+  ok "Saved $f (no passwords). It contains your domains — keep it private."
+}
+
+wipe_traces() {
+  title "Wipe traces"
+  cat <<EOF
+  Removes:  the script's log ($MS_LOG*) and erase report
+            root's saved shell history (/root/.bash_history)
+            temporary files left by this script
+            all backups except the newest one per component
+  Keeps:    every installed component, its settings, firewall rules and certificates
+EOF
+  echo
+  local a f; read -r -p "  Type WIPE to confirm (anything else cancels): " a || true
+  [[ "$a" == WIPE ]] || { ok "Cancelled — nothing removed."; return; }
+  rm -f "$MS_LOG".* /var/log/master_script.erase.log 2>/dev/null; : >"$MS_LOG"
+  : >/root/.bash_history 2>/dev/null; rm -rf /dev/shm/ms-bkp.* /dev/shm/ms-restore.* 2>/dev/null
+  for f in jitsi owncloud openvpn wireguard state; do ls -1t "$MS_BKP"/*-"$f".tar.gz.age 2>/dev/null | tail -n +2 | xargs -r rm -f; done
+  if yn "" "Also clear the system journal (all services, not only this script)?" no "other services' logs are cleared too"; then
+    journalctl --rotate >/dev/null 2>&1; journalctl --vacuum-time=1s >/dev/null 2>&1; ok "System journal cleared."
+  fi
+  ok "Traces wiped. Also run ${C_W}history -c${C_0} in your own shell to clear this session's history in memory."
+}
+
+menu_tools() {
+  local c
+  while true; do
+    title "Tools"
+    echo "    1) Server report (screen only)"
+    echo "    2) Disk usage & Docker cleanup"
+    echo "    3) Self-healing: $( [[ "$(state_get HEAL)" == 1 ]] && echo "on — turn off" || echo "off — turn on $STAR")"
+    echo "    4) Upgrade check"
+    echo "    5) Export answers file (no passwords)"
+    echo "    6) Wipe traces"
+    echo "    7) Alerts ($(alerts_count))"
+    echo "    0) Back"
+    choose c 7
+    case "$c" in
+      1) server_report; pause ;;
+      2) cleanup_menu; pause ;;
+      3) if [[ "$(state_get HEAL)" == 1 ]]; then heal_schedule off; else heal_schedule on; fi; pause ;;
+      4) upgrade_check; pause ;;
+      5) export_answers; pause ;;
+      6) wipe_traces; pause ;;
+      7) alerts_menu; pause ;;
+      0) return ;;
+    esac
+  done
+}
+
+# =============================================================================
+#  STATUS
+# =============================================================================
+ST=""; SMSG=""
+comp_status() {   # sets ST (ok|warn|fail|none|info) and SMSG
+  local s="$1" d days
+  ST=none; SMSG="not installed"
+  case "$s" in
+    harden)
+      if gate_ok harden; then if verify_harden; then ST=ok; else ST=fail; fi; SMSG="$VERIFY_MSG"
+      else ST=warn; SMSG="not secured yet"; fi ;;
+    jitsi|owncloud|openvpn|wireguard)
+      if [[ "$s" == wireguard ]] && legacy_wg_easy; then ST=warn; SMSG="old wg-easy found — open to replace it"; return; fi
+      if app_installed "$s"; then
+        if "verify_$s"; then ST=ok; else ST=fail; fi; SMSG="$VERIFY_MSG"
+        d="$(state_get "DOMAIN_$s")"
+        if [[ "$ST" == ok && -n "$d" ]]; then
+          days="$(cert_days_left "$d")"
+          if [[ -z "$days" ]]; then ST=warn; SMSG="$SMSG · no certificate"
+          elif (( days < 15 )); then ST=warn; SMSG="$SMSG · certificate expires in $days days"; fi
+        fi
+      fi ;;
+  esac
+}
+status_icon() {
+  case "$ST" in
+    ok) printf '%s✅%s' "$C_G" "$C_0" ;; warn) printf '%s⚠ %s' "$C_Y" "$C_0" ;;
+    fail) printf '%s⚠ %s' "$C_Y" "$C_0"; SMSG="DEGRADED: $SMSG" ;; *) printf '%s❌%s' "$C_R" "$C_0" ;;
+  esac
+}
+menu_line() {   # menu_line N comp
+  comp_status "$2"
+  local icon; icon="$(status_icon)"; [[ "$ST" == fail ]] && SMSG="DEGRADED: $SMSG"
+  printf '   %s) %-15s %s %s%s%s\n' "$1" "${STAGE_TITLE[$2]}" "$icon" "$C_D" "$SMSG" "$C_0"
+}
+header() {
+  local host head; host="$(hostname -f 2>/dev/null || hostname)"
+  head="$(printf 'MASTER SCRIPT v%s | Ubuntu %s | %s' "$MS_VERSION" "$(os_version)" "$host")"
+  echo
+  printf '%s╔══════════════════════════════════════════════════════════════╗%s\n' "$C_B" "$C_0"
+  printf '%s║%s  %s%-60.60s%s%s║%s\n' "$C_B" "$C_0" "$C_BOLD$C_W" "$head" "$C_0" "$C_B" "$C_0"
+  printf '%s╚══════════════════════════════════════════════════════════════╝%s\n' "$C_B" "$C_0"
+}
+f2b_summary() {
+  if ! command -v fail2ban-client >/dev/null; then echo "${C_D}not installed (installs when you open it)${C_0}"
+  elif ! fail2ban-client ping >/dev/null 2>&1; then echo "${C_Y}⚠ ${C_0}${C_D}installed, not running${C_0}"
+  else echo "${C_G}✅${C_0} ${C_D}$(f2b_jails | wc -l) jail(s)${C_0}"; fi
+}
+shared_line() {
+  local dk px
+  if docker_ok; then dk="${C_G}✅${C_0}"; elif gate_ok base; then dk="${C_Y}⚠${C_0}"; else dk="➖"; fi
+  if [[ -f /etc/nginx/sites-available/ms-00-default.conf ]]; then
+    if systemctl is-active --quiet nginx 2>/dev/null; then px="${C_G}✅${C_0}"; else px="${C_Y}⚠${C_0}"; fi
+  else px="➖"; fi
+  printf '  %sShared parts:%s Docker %s · Web proxy %s   %s(installed automatically when needed)%s\n' "$C_D" "$C_0" "$dk" "$px" "$C_D" "$C_0"
+  (( $(alerts_count) > 0 )) && printf '  %s⚠ %s alert(s) — Tools › 7) Alerts%s\n' "$C_Y" "$(alerts_count)" "$C_0"
+  return 0
+}
+
+# =============================================================================
+#  RUN A GUIDED INSTALL (retry / log / roll back)
+# =============================================================================
+run_stage() {
+  local s="$1" c
+  running_note "Installing ${STAGE_TITLE[$s]}"
+  while true; do
+    if "stage_$s"; then running_note "menu"; return 0; fi
+    [[ -n "${MS_UNATTENDED:-}" ]] && { running_note "menu"; return 1; }
+    [[ "$s" == harden ]] && { PICK_ZERO="Back"; pick c "" "What now?" "Retry $STAR" "View the log"; case "$c" in 1) continue ;; 2) view_log; continue ;; *) running_note "menu"; return 1 ;; esac; }
+    echo
+    PICK_ZERO="Back — roll back this install (removes what it added)"
+    pick c "" "What now?" "Retry $STAR" "View the log" "Keep it as it is and go back (resume later)"
+    case "$c" in
+      1) continue ;;
+      2) view_log ;;
+      3) running_note "menu"; return 1 ;;
+      *) rollback_comp "$s"; running_note "menu"; return 1 ;;
+    esac
+  done
+}
+view_log() { if command -v less >/dev/null && [[ -t 1 ]]; then less -R +G "$MS_LOG"; else tail -n 80 "$MS_LOG"; pause; fi; }
+
+# =============================================================================
+#  UNINSTALL ONE COMPONENT (shows what is kept because others still use it)
+# =============================================================================
+uninstall_flow() {
+  local s="$1" dd=0 line pp other
+  title "Uninstall ${STAGE_TITLE[$s]}"
+  echo "  Will be removed: its containers/service, its Nginx site, its check status$( [[ -f "$F2B_DIR/ms-$s.conf" ]] && echo ", its fail2ban jail")."
+  echo "  Firewall rules:"
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue; pp="$(spec_port "$line")"
+    if [[ -n "$pp" ]] && port_used_by_other "$s" "${pp%/*}" "${pp#*/}"; then
+      other="$(grep -E "^PORT_[a-z]+=.*\b${pp%/*}/${pp#*/}\b" "$MS_STATE" | grep -v "^PORT_$s=" | sed -E 's/^PORT_([a-z]+)=.*/\1/' | head -n1)"
+      echo "    ${pp}  → KEPT, still used by ${STAGE_TITLE[$other]:-$other}"
+    else echo "    ${pp:-${line#ufw }}  → will be removed"; fi
+  done < <(ufw_specs "$s")
+  if [[ "$s" == jitsi || "$s" == owncloud ]]; then
+    if (( $(web_apps_installed) > 1 )); then echo "    80/443  → KEPT, still used by another web component"
+    else echo "    80/443  → will be closed (no other web component)"; fi
+  fi
+  echo "  Docker, the web proxy, fail2ban and every other component stay as they are."
+  echo
+  PICK_ZERO="Back (cancel)"
+  pick dd "" "Its data (users, files, VPN profiles):" "Keep the data $STAR — reinstall picks it up" "Delete the data (cannot be undone)"
+  (( dd == 0 )) && return
+  confirm_name "$s" || return
+  uninstall_component "$s" "$(( dd == 2 ? 1 : 0 ))"
   ok "${STAGE_TITLE[$s]} removed."
   echo; info "Re-checking the other components:"
-  for c in "${STAGES[@]}"; do [[ "$c" == "$s" ]] && continue; gate_ok "$c" && status_line "$c"; done
-  pause
+  local c n=1; for c in "${APPS[@]}"; do [[ "$c" == "$s" ]] && { n=$((n+1)); continue; }; menu_line "$n" "$c"; n=$((n+1)); done
+}
+
+# =============================================================================
+#  COMPONENT MENUS
+# =============================================================================
+comp_header() { title "$1"; comp_status "$2"; printf '  %s %s\n\n' "$(status_icon)" "$SMSG"; local fw; fw="$(ufw_specs "$2" | sed "s/^ufw //; s/ comment 'ms:.*'//" | tr '\n' ';' | sed 's/;$//; s/;/ · /g')"; [[ -n "$fw" ]] && printf '  %sFirewall: %s%s\n\n' "$C_D" "$fw" "$C_0"; return 0; }
+not_installed_menu() {   # not_installed_menu comp "description" → 0 if installed now
+  local c
+  title "${STAGE_TITLE[$1]} — not installed"
+  echo "    $2"; echo
+  echo "    1) Install"
+  echo "    0) Back"
+  choose c 1
+  [[ "$c" == 1 ]] && { run_stage "$1"; pause; }
+  return 1
+}
+
+menu_jitsi() {
+  local c u p dir="$MS_OPT/jitsi"
+  app_installed jitsi || { not_installed_menu jitsi "Video meetings · needs a subdomain (e.g. meet.) · opens UDP 10000"; return; }
+  while true; do
+    comp_header "Jitsi Meet › $(state_get DOMAIN_jitsi)" jitsi
+    cat <<EOF
+    1) Add user             4) List users                      7) Upgrade to a newer version
+    2) Delete user          5) Guests on/off (now: $( [[ "$(get_env "$dir/.env" ENABLE_GUESTS)" == 1 ]] && echo on || echo off))       8) Logs
+    3) Change password      6) Restart / Stop / Start / Status  9) Uninstall
+    0) Back
+EOF
+    choose c 9
+    case "$c" in
+      1) ask u "" "New username" || continue; valid_user "$u" || { warn "Letters, digits, . _ - only."; pause; continue; }
+         ask_secret p "" "Password for $u"; run "Creating $u" jitsi_prosody register "$u" "$JITSI_XMPP_DOMAIN" "$p"; pause ;;
+      2) jitsi_list_users; ask u "" "Username to delete" || continue; confirm_name "$u" && run "Deleting $u" jitsi_prosody deluser "$u@$JITSI_XMPP_DOMAIN"; pause ;;
+      3) jitsi_list_users; ask u "" "Username" || continue; ask_secret p "" "New password for $u"; run "Changing password for $u" jitsi_prosody register "$u" "$JITSI_XMPP_DOMAIN" "$p"; pause ;;
+      4) jitsi_list_users; pause ;;
+      5) if [[ "$(get_env "$dir/.env" ENABLE_GUESTS)" == 1 ]]; then set_env "$dir/.env" ENABLE_GUESTS 0; else set_env "$dir/.env" ENABLE_GUESTS 1; fi
+         run "Applying guest setting" compose jitsi up -d; pause ;;
+      6) service_menu jitsi; pause ;;
+      7) jitsi_upgrade; pause ;;
+      8) log_pick jitsi ;;
+      9) uninstall_flow jitsi; pause; app_installed jitsi || return ;;
+      0) return ;;
+    esac
+  done
+}
+jitsi_list_users() {
+  local d f; d="$(jitsi_accounts_dir)"; echo "  ${C_BOLD}Jitsi users:${C_0}"
+  if compgen -G "$d/*.dat" >/dev/null; then for f in "$d"/*.dat; do echo "   • $(basename "$f" .dat | sed 's/%2e/./g;s/%2d/-/g;s/%5f/_/g')"; done
+  else echo "   (none)"; fi
+}
+jitsi_upgrade() {
+  local cur new tmp dir="$MS_OPT/jitsi" f b
+  cur="$(cat "$dir/.ms-release" 2>/dev/null)"; new="$(latest_gh_tag jitsi/docker-jitsi-meet '^stable-[0-9]+(-[0-9]+)?$')"
+  info "Installed: $cur   Newest upstream: ${new:-unknown}   (tested by this script: $PIN_JITSI)"
+  [[ -z "$new" || "$new" == "$cur" ]] && { ok "Already on the newest release."; return; }
+  [[ "$new" != "$PIN_JITSI" ]] && warn "$new has not been tested with this script."
+  yn "" "Upgrade to $new? (.env and config are kept; a backup is taken first)" no || return
+  backup_ready && backup_component jitsi
+  tar -czf "$MS_BACKUP/jitsi-cfg-$(date +%Y%m%d-%H%M%S).tgz" -C "$dir" .env cfg 2>/dev/null
+  tmp="$(mktemp -d)"; jitsi_fetch_release "$new" "$tmp" || { rm -rf "$tmp"; return 1; }
+  ( shopt -s dotglob; for f in "$tmp"/*; do b="$(basename "$f")"; [[ "$b" == ".env" || "$b" == "cfg" ]] && continue; rm -rf "${dir:?}/$b"; cp -a "$f" "$dir/"; done )
+  rm -rf "$tmp"; echo "$new" >"$dir/.ms-release"
+  run "Pulling new images" retry 3 compose jitsi pull && run "Restarting Jitsi" compose jitsi up -d
+  if verify_jitsi; then ok "Jitsi upgraded to $new."; else warn "Jitsi did not come back: $VERIFY_MSG — restore from Backups if needed."; fi
+}
+service_menu() {   # restart / stop / start / status for a component
+  local c s="$1"
+  PICK_ZERO="Back"
+  pick c "" "${STAGE_TITLE[$s]}:" "Restart" "Stop" "Start" "Status"
+  case "$s:$c" in
+    jitsi:1|owncloud:1) run "Restarting" compose "$s" restart ;;
+    jitsi:2|owncloud:2) run "Stopping" compose "$s" stop ;;
+    jitsi:3|owncloud:3) run "Starting" compose "$s" up -d ;;
+    jitsi:4|owncloud:4) compose "$s" ps ;;
+    openvpn:1) run "Restarting" systemctl restart openvpn-server@server ;;
+    openvpn:2) run "Stopping" systemctl stop openvpn-server@server ;;
+    openvpn:3) run "Starting" systemctl start openvpn-server@server ;;
+    openvpn:4) systemctl --no-pager status openvpn-server@server | head -n 12 ;;
+    wireguard:1) run "Restarting" systemctl restart "wg-quick@$(wg_nic)" ;;
+    wireguard:2) run "Stopping" systemctl stop "wg-quick@$(wg_nic)" ;;
+    wireguard:3) run "Starting" systemctl start "wg-quick@$(wg_nic)" ;;
+    wireguard:4) wgi server status ;;
+  esac
+}
+
+menu_owncloud() {
+  local c u p n args
+  app_installed owncloud || { not_installed_menu owncloud "Files & sharing · needs a subdomain (e.g. cloud.) · no extra ports"; return; }
+  while true; do
+    comp_header "ownCloud › $(state_get DOMAIN_owncloud)" owncloud
+    cat <<'EOF'
+    1) Add user             5) Reset admin password      9) Uninstall
+    2) Delete user          6) Apps & Marketplace       10) Maintenance mode on/off
+    3) Reset password       7) Upgrade to a newer version 11) Run an occ command
+    4) List users           8) Logs                     12) Restart / Stop / Start / Status
+    0) Back
+EOF
+    choose c 12
+    case "$c" in
+      1) ask u "" "New username" || continue; valid_user "$u" || { warn "Letters, digits, . _ - only."; pause; continue; }
+         n="$u"; ask n "" "Display name" "$u" || continue; ask_secret p "" "Password for $u"
+         OC_PASS="$p" run "Creating $u" compose owncloud exec -T -e OC_PASS owncloud occ user:add --password-from-env --display-name="$n" "$u"; pause ;;
+      2) occ user:list; ask u "" "Username to delete (their files too)" || continue; confirm_name "$u" && run "Deleting $u" occ user:delete "$u"; pause ;;
+      3|5) if [[ "$c" == 5 ]]; then u="$(get_env "$MS_OPT/owncloud/.env" ADMIN_USERNAME)"; else occ user:list; ask u "" "Username" || continue; fi
+         ask_secret p "" "New password for $u"; OC_PASS="$p" run "Resetting password for $u" compose owncloud exec -T -e OC_PASS owncloud occ user:resetpassword --password-from-env "$u"; pause ;;
+      4) occ user:list; pause ;;
+      6) oc_apps_menu ;;
+      7) oc_upgrade; pause ;;
+      8) log_pick owncloud ;;
+      9) uninstall_flow owncloud; pause; app_installed owncloud || return ;;
+      10) if occ maintenance:mode 2>/dev/null | grep -q enabled; then run "Maintenance mode OFF" occ maintenance:mode --off; else run "Maintenance mode ON" occ maintenance:mode --on; fi; pause ;;
+      11) ask n "" "occ command (e.g. status)" || continue; read -r -a args <<<"$n"; occ "${args[@]}"; pause ;;
+      12) service_menu owncloud; pause ;;
+      0) return ;;
+    esac
+  done
+}
+oc_apps_menu() {
+  local c a
+  PICK_ZERO="Back"
+  pick c "" "Apps & Marketplace:" "List apps" "Enable an app" "Disable an app" "Install from the Marketplace"
+  case "$c" in
+    1) occ app:list ;;
+    2) ask a "" "App id" && run "Enabling $a" occ app:enable "$a" ;;
+    3) ask a "" "App id" && run "Disabling $a" occ app:disable "$a" ;;
+    4) ask a "" "Marketplace app id (e.g. twofactor_totp, files_texteditor)" && run "Installing $a" occ market:install "$a" ;;
+  esac
+  (( c > 0 )) && pause
+}
+oc_upgrade() {
+  local cur new env="$MS_OPT/owncloud/.env"
+  cur="$(get_env "$env" OWNCLOUD_VERSION)"; new="$(latest_oc_tag)"
+  info "Installed: $cur   Newest upstream: ${new:-unknown}   (tested by this script: $PIN_OWNCLOUD)"
+  [[ -z "$new" || "$new" == "$cur" ]] && { ok "Already on the newest version."; return; }
+  [[ "$new" != "$PIN_OWNCLOUD" ]] && warn "$new has not been tested with this script."
+  yn "" "Upgrade ownCloud to $new? (a backup is taken first)" no || return
+  backup_ready && backup_component owncloud
+  set_env "$env" OWNCLOUD_VERSION "$new"
+  run "Pulling ownCloud $new" retry 3 compose owncloud pull owncloud && run "Restarting ownCloud" compose owncloud up -d
+  wait_until 300 "Waiting for ownCloud" oc_installed || true
+  if verify_owncloud; then ok "ownCloud upgraded to $new."; else warn "ownCloud did not come back: $VERIFY_MSG — restore from Backups if needed."; fi
+}
+
+menu_openvpn() {
+  local c u pw
+  app_installed openvpn || { not_installed_menu openvpn "VPN · no domain needed · opens UDP 1194 (you can choose)"; return; }
+  [[ -f "$OVPN_SCRIPT" ]] || fetch_pinned angristan/openvpn-install "$PIN_OVPN_COMMIT" openvpn-install.sh "$OVPN_SCRIPT" >/dev/null
+  while true; do
+    comp_header "OpenVPN" openvpn
+    cat <<EOF
+    1) Add client (.ovpn file)    4) Renew a client certificate    8) Logs
+    2) List clients               5) Restart / Stop / Start / Status 9) Uninstall
+    3) Revoke a client
+    0) Back
+EOF
+    choose c 9
+    case "$c" in
+      1) ask u "" "Client name" "client$(( $(find "$MS_OVPN_CLIENTS" -name '*.ovpn' 2>/dev/null | wc -l) + 1 ))" || continue
+         valid_user "$u" || { warn "Letters, digits, . _ - only."; pause; continue; }
+         pw=0; yn "" "Protect this profile with a password?" no "simpler on phones" && pw=1
+         ovpn_add_client "$u" "$pw"; pause ;;
+      2) ovpn client list; pause ;;
+      3) ovpn client list; ask u "" "Client to revoke" || continue; confirm_name "$u" && { run "Revoking $u" ovpn client revoke "$u" && rm -f "$MS_OVPN_CLIENTS/$u.ovpn"; }; pause ;;
+      4) ovpn client list; ask u "" "Client to renew" || continue; run "Renewing $u" ovpn client renew "$u"; pause ;;
+      5) service_menu openvpn; pause ;;
+      8) log_pick openvpn ;;
+      9) uninstall_flow openvpn; pause; app_installed openvpn || return ;;
+      0) return ;;
+    esac
+  done
+}
+
+menu_wireguard() {
+  local c u
+  if legacy_wg_easy; then
+    title "WireGuard — old wg-easy found"
+    echo "    This server still runs the old wg-easy (web UI). The new WireGuard needs no"
+    echo "    domain and no web UI. Peers made in wg-easy must be re-added afterwards."
+    echo; echo "    1) Remove the old wg-easy $STAR"; echo "    0) Back"
+    choose c 1; [[ "$c" == 1 ]] && { remove_legacy_wg_easy; pause; }
+    return
+  fi
+  app_installed wireguard || { not_installed_menu wireguard "VPN · no domain needed · opens UDP 51820 (you can choose)"; return; }
+  [[ -f "$WG_SCRIPT" ]] || fetch_pinned angristan/wireguard-install "$PIN_WG_COMMIT" wireguard-install.sh "$WG_SCRIPT" >/dev/null
+  while true; do
+    comp_header "WireGuard" wireguard
+    cat <<'EOF'
+    1) Add client (QR code + .conf)   4) Show a client's QR code   8) Logs
+    2) List clients                   5) Server status             9) Uninstall
+    3) Revoke a client                6) Restart / Stop / Start
+    0) Back
+EOF
+    choose c 9
+    case "$c" in
+      1) ask u "" "Client name" "client$(( $(find "$MS_WG_CLIENTS" -name '*.conf' 2>/dev/null | wc -l) + 1 ))" || continue
+         valid_user "$u" || { warn "Letters, digits, . _ - only."; pause; continue; }
+         wg_add_client "$u" || err "Could not add $u (see Logs › WireGuard)."; pause ;;
+      2) wgi client list; pause ;;
+      3) wgi client list; ask u "" "Client to revoke" || continue; confirm_name "$u" && { run "Revoking $u" wgi client revoke "$u" && rm -f "$MS_WG_CLIENTS/$u.conf"; }; pause ;;
+      4) ls -1 "$MS_WG_CLIENTS" 2>/dev/null | sed 's/\.conf$//; s/^/   • /'; ask u "" "Client name" || continue; wg_show_qr "$u"; pause ;;
+      5) wgi server status; pause ;;
+      6) service_menu wireguard; pause ;;
+      8) log_pick wireguard ;;
+      9) uninstall_flow wireguard; pause; app_installed wireguard || return ;;
+      0) return ;;
+    esac
+  done
+}
+
+# =============================================================================
+#  FIREWALL & SSH
+# =============================================================================
+rule_owner() { local t; t="$(sed -nE "s/.*comment 'ms:([a-z]+)'.*/\1/p" <<<"$1")"; case "$t" in web) echo "web proxy";; ssh) echo "SSH";; custom) echo "custom";; "") echo "-";; *) echo "${STAGE_TITLE[$t]:-$t}";; esac; }
+menu_security() {
+  local c
+  while true; do
+    title "Firewall & SSH"
+    if gate_ok harden; then if verify_harden; then ok "$VERIFY_MSG"; else warn "$VERIFY_MSG"; fi
+    else warn "Not secured yet: the firewall is off (component rules are saved and apply once you run 1)."; fi
+    command -v sshd >/dev/null && printf '  SSH: port %s · password login %s · root %s\n' "$(ssh_port)" \
+        "$(sshd -T 2>/dev/null | awk '$1=="passwordauthentication"{print $2}')" "$(sshd -T 2>/dev/null | awk '$1=="permitrootlogin"{print $2}')"
+    printf '  Docker/UFW leak fix: %s · automatic updates: %s\n\n' "$(docker_ufw_fix_present && echo on || echo off)" "$(systemctl is-enabled unattended-upgrades 2>/dev/null || echo off)"
+    echo "    1) Secure the server (guided: firewall, fail2ban, SSH, updates) $( gate_ok harden || echo "$STAR")"
+    echo "    2) Firewall rules"
+    echo "    3) SSH settings (port, key-only login)"
+    echo "    4) Automatic security updates"
+    echo "    0) Back"
+    choose c 4
+    case "$c" in
+      1) run_stage harden; pause ;;
+      2) menu_firewall ;;
+      3) preflight && harden_ssh; pause ;;
+      4) preflight && harden_unattended; pause ;;
+      0) return ;;
+    esac
+  done
+}
+menu_firewall() {
+  command -v ufw >/dev/null || { warn "UFW is not installed yet (installs with any component or with Secure the server)."; pause; return; }
+  local c p proto src n sp t out spec specs
+  while true; do
+    title "Firewall rules"; ufw status | head -n1 | sed 's/^/  /'
+    ufw_active || echo "  ${C_Y}The firewall is off: rules are saved and apply once you run Secure the server.${C_0}"
+    echo
+    echo "    1) Show all rules (with owner)       4) Delete a rule"
+    echo "    2) Rules by component                5) Allow SSH only from my IP"
+    echo "    3) Add a custom rule                 6) Re-apply rules for installed components"
+    echo "    0) Back"
+    choose c 6
+    case "$c" in
+      1) ufw show added 2>/dev/null | grep '^ufw ' | while IFS= read -r spec; do printf '    %-50s owner: %s\n' "$(sed "s/^ufw //; s/ comment 'ms:.*'//" <<<"$spec")" "$(rule_owner "$spec")"; done; pause ;;
+      2) for t in ssh web jitsi owncloud openvpn wireguard custom; do printf '  %s%s%s\n' "$C_BOLD" "$( [[ $t == web ]] && echo 'web proxy (80/443)' || echo "${STAGE_TITLE[$t]:-$t}")" "$C_0"; out="$(ufw_specs "$t")"; if [[ -n "$out" ]]; then printf '%s\n' "$out" | sed "s/^ufw /     /; s/ comment 'ms:.*'//"; else echo "     (none)"; fi; done; pause ;;
+      3) ask p "" "Port" || continue; valid_port "$p" || { warn "Invalid port."; pause; continue; }
+         PICK_ZERO="Default (TCP)"; pick n "" "Protocol:" "TCP $STAR" "UDP"; [[ "$n" == 2 ]] && proto=udp || proto=tcp
+         ask src "" "Allowed source (any, or IP/CIDR)" "any" || continue; [[ "$src" == any ]] || valid_ipcidr "$src" || { warn "Invalid source."; pause; continue; }
+         ufw_open custom "$p" "$proto" "$src" && ok "Allowed $p/$proto from $src (owner: custom)"; pause ;;
+      4) mapfile -t specs < <(ufw show added 2>/dev/null | grep '^ufw ')
+         (( ${#specs[@]} == 0 )) && { info "No rules."; pause; continue; }
+         for n in "${!specs[@]}"; do printf '    %2d) %-48s owner: %s\n' $((n+1)) "$(sed "s/^ufw //; s/ comment 'ms:.*'//" <<<"${specs[$n]}")" "$(rule_owner "${specs[$n]}")"; done
+         echo "     0) Back"; choose n "${#specs[@]}" "Rule to delete"; (( n == 0 )) && continue
+         spec="${specs[$((n-1))]}"; sp="$(ssh_port)"
+         if [[ "$spec" =~ (^ufw allow ${sp}/tcp|port ${sp} proto tcp) ]] && (( $(printf '%s\n' "${specs[@]}" | grep -cE "^ufw allow ${sp}/tcp|port ${sp} proto tcp") <= 1 )); then
+           err "That's the only rule allowing SSH — refusing (you'd be locked out)."; pause; continue
+         fi
+         yn "" "Delete: ${spec#ufw }?" no && ufw_delete_spec "$spec" && ok "Deleted."; pause ;;
+      5) fw_ssh_myip; pause ;;
+      6) fw_reapply; pause ;;
+      0) return ;;
+    esac
+  done
+}
+fw_ssh_myip() {
+  local ip sp line; ip="${SSH_CLIENT%% *}"; sp="$(ssh_port)"
+  ask ip "" "Your IP address (or CIDR)" "$ip" || return; valid_ipcidr "$ip" || { warn "Invalid IP."; return; }
+  ufw_open ssh "$sp" tcp "$ip"; ok "Allowed SSH $sp/tcp from $ip."
+  warn "Only remove the 'from anywhere' SSH rule if your IP never changes — or you'll be locked out."
+  if yn "" "Remove the SSH rule that allows everyone?" no "safer to keep it"; then
+    while IFS= read -r line; do [[ "$line" == "ufw allow $sp/tcp comment 'ms:ssh'" ]] && ufw_delete_spec "$line"; done < <(ufw_specs ssh)
+    ok "SSH now only from $ip."
+  fi
+}
+fw_reapply() {
+  local p
+  command -v ufw >/dev/null || return 0
+  gate_ok harden && { ufw_has ssh || ufw_open ssh "$(ssh_port)" tcp; }
+  [[ -f /etc/nginx/sites-available/ms-00-default.conf ]] && (( $(web_apps_installed) > 0 )) && { ufw_has web || { ufw_open web 80 tcp; ufw_open web 443 tcp; }; port_claim web "80/tcp 443/tcp"; }
+  if app_installed jitsi; then p="$(state_get JITSI_JVB_PORT)"; p="${p:-10000}"; ufw_close jitsi >/dev/null; ufw_open jitsi "$p" udp; [[ "$(state_get DOCKER_UFW_FIX)" == 1 ]] && ufw_route_open jitsi "$p" udp; fi
+  if app_installed openvpn && [[ -n "$(state_get OVPN_PORT)" ]]; then ufw_close openvpn >/dev/null; ufw_open openvpn "$(state_get OVPN_PORT)" "$(state_get OVPN_PROTO)"; fi
+  if app_installed wireguard; then p="$(state_get WG_PORT)"; p="${p:-51820}"; ufw_close wireguard >/dev/null; ufw_open wireguard "$p" udp; fi
+  [[ "$(state_get DOCKER_UFW_FIX)" == 1 ]] && docker_ufw_fix_apply
+  ok "Rules re-applied."
+}
+
+# =============================================================================
+#  FAIL2BAN (own menu)
+# =============================================================================
+menu_fail2ban() {
+  local c j ip v ips jails
+  if ! command -v fail2ban-client >/dev/null; then
+    title "fail2ban"; info "fail2ban is not installed — installing it now."
+    { preflight && ensure_fail2ban; } || { pause; return; }
+  fi
+  while true; do
+    title "fail2ban"; printf '  Jails: %s\n  Whitelist: %s\n\n' "$(f2b_jails | tr '\n' ' ')" "127.0.0.1 ::1 $(state_get F2B_IGNORE)"
+    cat <<'EOF'
+    1) Status of all jails              6) Remove an IP from the whitelist
+    2) Banned IPs per jail              7) Ban settings (ban time, find time, retries)
+    3) Unban an IP (all jails)          8) Enable / disable a jail
+    4) Ban an IP manually               9) fail2ban log
+    5) Whitelist an IP (never banned)
+    0) Back
+EOF
+    choose c 9
+    case "$c" in
+      1) for j in $(f2b_jails); do printf '  %-18s banned now %-4s total %s\n' "$j" "$(fail2ban-client status "$j" | sed -n 's/.*Currently banned:[[:space:]]*//p')" "$(fail2ban-client status "$j" | sed -n 's/.*Total banned:[[:space:]]*//p')"; done; pause ;;
+      2) for j in $(f2b_jails); do printf '  %s%s%s: ' "$C_BOLD" "$j" "$C_0"; fail2ban-client status "$j" | sed -n 's/.*Banned IP list:[[:space:]]*//p'; done; pause ;;
+      3) ask ip "" "IP to unban" || continue; run "Unbanning $ip" fail2ban-client unban "$ip"; pause ;;
+      4) ask ip "" "IP to ban" || continue; valid_ipcidr "$ip" || { warn "Invalid IP."; pause; continue; }
+         mapfile -t jails < <(f2b_jails); PICK_ZERO="Back"; pick j "" "Ban in which jail?" "${jails[@]}"; (( j == 0 )) && continue
+         run "Banning $ip" fail2ban-client set "${jails[$((j-1))]}" banip "$ip"; pause ;;
+      5) ask ip "" "IP/CIDR to whitelist" "${SSH_CLIENT%% *}" || continue; valid_ipcidr "$ip" || { warn "Invalid IP."; pause; continue; }
+         ips="$(state_get F2B_IGNORE)"; state_set F2B_IGNORE "$(echo "$ips $ip" | xargs -n1 | sort -u | xargs)"; f2b_write_ignore; run "Reloading fail2ban" f2b_reload; pause ;;
+      6) read -r -a jails <<<"$(state_get F2B_IGNORE)"; (( ${#jails[@]} == 0 )) && { info "Whitelist is empty."; pause; continue; }
+         PICK_ZERO="Back"; pick j "" "Remove which IP?" "${jails[@]}"; (( j == 0 )) && continue
+         unset "jails[$((j-1))]"; state_set F2B_IGNORE "${jails[*]}"; f2b_write_ignore; run "Reloading fail2ban" f2b_reload; pause ;;
+      7) v="$(state_get F2B_BANTIME)"; ask v F2B_BANTIME "Ban time (e.g. 1h, 1d)" "${v:-1h}" || continue; state_set F2B_BANTIME "$v"
+         v="$(state_get F2B_FINDTIME)"; ask v F2B_FINDTIME "Find time (e.g. 10m)" "${v:-10m}" || continue; state_set F2B_FINDTIME "$v"
+         v="$(state_get F2B_MAXRETRY)"; ask v F2B_MAXRETRY "Max retries" "${v:-5}" || continue; state_set F2B_MAXRETRY "$v"
+         f2b_write_base; run "Reloading fail2ban" f2b_reload; pause ;;
+      8) jails=(sshd recidive nginx-http-auth nginx-botsearch); app_installed owncloud && jails+=(owncloud)
+         local labels=() x; for x in "${jails[@]}"; do labels+=("$x — $( [[ -f "$F2B_DIR/ms-toggle-$x.local" ]] && echo disabled || echo enabled)"); done
+         PICK_ZERO="Back"; pick j "" "Switch which jail on/off?" "${labels[@]}"; (( j == 0 )) && continue
+         x="${jails[$((j-1))]}"
+         if [[ -f "$F2B_DIR/ms-toggle-$x.local" ]]; then rm -f "$F2B_DIR/ms-toggle-$x.local"; info "Enabling $x"
+         else [[ "$x" == sshd ]] && { yn "" "Disabling sshd weakens SSH protection. Disable anyway?" no || continue; }; printf '[%s]\nenabled = false\n' "$x" >"$F2B_DIR/ms-toggle-$x.local"; info "Disabling $x"; fi
+         run "Reloading fail2ban" f2b_reload; pause ;;
+      9) log_pick fail2ban ;;
+      0) return ;;
+    esac
+  done
+}
+
+# =============================================================================
+#  CERTIFICATES
+# =============================================================================
+menu_certs() {
+  command -v certbot >/dev/null || { warn "No certificates yet: Jitsi and ownCloud get theirs when you install them."; pause; return; }
+  local c d
+  while true; do
+    title "Certificates"
+    for d in /etc/letsencrypt/live/*/; do [[ -d "$d" ]] || continue; d="$(basename "$d")"; [[ "$d" == README ]] && continue; printf '   • %-40s %s days left\n' "$d" "$(cert_days_left "$d")"; done
+    echo
+    echo "    1) Full certificate details     3) Renewal test (dry run)"
+    echo "    2) Renew now                    4) Certificate for a new subdomain"
+    echo "    0) Back"
+    choose c 4
+    case "$c" in
+      1) certbot certificates; pause ;;
+      2) run "Renewing certificates" certbot renew && nginx_reload; pause ;;
+      3) certbot renew --dry-run; pause ;;
+      4) ask d "" "Subdomain (FQDN)" || continue; valid_domain "$d" && ensure_cert "$d"; pause ;;
+      0) return ;;
+    esac
+  done
 }
 
 # =============================================================================
@@ -1957,39 +2639,39 @@ menu_erase() {
   sp="$(ssh_port)"
   cat <<EOF
   This permanently removes:
-   • Jitsi, ownCloud and wg-easy containers, volumes, images and ALL their data
-   • OpenVPN server and all client profiles
+   • Jitsi and ownCloud: containers, volumes, images and ALL their data
+   • OpenVPN and WireGuard: servers, keys and all client profiles
    • All ms-* Nginx sites and certificates, then Nginx and certbot
    • Docker Engine and /var/lib/docker (every container on this server)
-   • fail2ban ms-* jails, the Docker/UFW leak fix, every UFW rule tagged ms:* except ms:ssh
-   • $MS_ETC and $MS_OPT
+   • fail2ban ms-* settings, the Docker/UFW fix, every firewall rule except SSH
+   • Backups, self-healing, alerts, $MS_ETC and $MS_OPT
 
-  Kept so you stay connected: UFW stays ON, SSH port $sp stays allowed, SSH keeps port $sp.
+  Kept so you stay connected: the firewall stays on, SSH port $sp stays allowed.
   ${C_R}No backup is made. Erased data cannot be recovered.${C_0}
 
 EOF
-  read -r -p "  Confirmation 1 of 2 — type ERASE EVERYTHING: " a || return
-  [[ "$a" == "ERASE EVERYTHING" ]] || { ok "Cancelled — nothing was erased."; pause; return; }
+  read -r -p "  Confirmation 1 of 2 — type ERASE EVERYTHING (anything else cancels): " a || return
+  [[ "$a" == "ERASE EVERYTHING" ]] || { ok "Cancelled — nothing was erased."; return; }
   echo "  Confirmation 2 of 2:"
-  erase_countdown || { pause; return; }
-  erase_all
-  pause
-  exit 0
+  erase_countdown || return
+  erase_all; pause; exit 0
 }
 erase_all() {
   local s d sp report="/var/log/master_script.erase.log"
-  sp="$(ssh_port)"
-  { echo "master_script erase — $(date)"; } >"$report"
-  MS_LOG="$report"
+  sp="$(ssh_port)"; echo "master_script erase — $(date)" >"$report"; MS_LOG="$report"
   title "Erasing"
   for s in jitsi owncloud wireguard; do
-    if [[ -f "$MS_OPT/$s/docker-compose.yml" ]] && docker_ok; then run "Removing $s" compose "$s" down -v --rmi all --remove-orphans; fi
+    if [[ -f "$MS_OPT/$s/docker-compose.yml" ]] && docker_ok; then run "Removing $s containers" compose "$s" down -v --rmi all --remove-orphans; fi
   done
   if [[ -f /etc/openvpn/server/server.conf ]]; then
-    [[ -f "$OVPN_SCRIPT" ]] || curl -fsSL -o "$OVPN_SCRIPT" https://raw.githubusercontent.com/angristan/openvpn-install/master/openvpn-install.sh
+    [[ -f "$OVPN_SCRIPT" ]] || fetch_pinned angristan/openvpn-install "$PIN_OVPN_COMMIT" openvpn-install.sh "$OVPN_SCRIPT"
     run "Uninstalling OpenVPN" ovpn uninstall --force
   fi
-  rm -rf "$MS_OVPN_CLIENTS"
+  if [[ -f /etc/wireguard/params ]]; then
+    [[ -f "$WG_SCRIPT" ]] || { mkdir -p "$MS_OPT/wg"; fetch_pinned angristan/wireguard-install "$PIN_WG_COMMIT" wireguard-install.sh "$WG_SCRIPT"; }
+    run "Uninstalling WireGuard" wgi uninstall --force
+  fi
+  rm -rf "$MS_OVPN_CLIENTS" "$MS_WG_CLIENTS"
   if command -v certbot >/dev/null; then
     for s in jitsi owncloud wireguard; do d="$(state_get "DOMAIN_$s")"; [[ -n "$d" ]] && cert_remove "$d"; done
   fi
@@ -2000,20 +2682,21 @@ erase_all() {
     run "Removing Docker Engine" env DEBIAN_FRONTEND=noninteractive apt-get purge -y -q docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin docker-ce-rootless-extras
     rm -rf /var/lib/docker /var/lib/containerd /etc/docker /etc/apt/sources.list.d/docker.sources /etc/apt/keyrings/docker.asc
   fi
-  rm -f "$F2B_DIR"/ms-base.conf "$F2B_DIR"/ms-web.conf "$F2B_DIR"/ms-zz-ignore.conf "$F2B_DIR"/ms-toggle-*.local
-  # keep the sshd jail definition so SSH stays protected
-  command -v fail2ban-client >/dev/null && { f2b_reload || true; }
+  rm -f "$F2B_DIR"/ms-base.conf "$F2B_DIR"/ms-web.conf "$F2B_DIR"/ms-owncloud.conf "$F2B_DIR"/ms-zz-ignore.conf "$F2B_DIR"/ms-toggle-*.local /etc/fail2ban/filter.d/ms-owncloud.conf /etc/fail2ban/fail2ban.d/ms-privacy.local
+  command -v fail2ban-client >/dev/null && { f2b_reload || true; }   # the sshd jail stays: SSH stays protected
   if command -v ufw >/dev/null; then
     docker_ufw_fix_remove
-    for s in web jitsi openvpn wireguard custom; do ufw_close "$s"; done
+    for s in web jitsi owncloud openvpn wireguard custom; do ufw_close "$s" >/dev/null; done
     ufw status | grep -qE "^$sp/tcp .*ALLOW" || ufw allow proto tcp to any port "$sp" comment "ms:ssh" >>"$MS_LOG" 2>&1
-    ok "UFW stays on; SSH $sp/tcp allowed."
+    ok "Firewall stays on; SSH $sp/tcp allowed."
   fi
   if [[ -f /etc/ssh/sshd_config.d/00-ms-hardening.conf ]]; then
     rm -f /etc/ssh/sshd_config.d/00-ms-hardening.conf
     [[ "$sp" != 22 ]] && printf '# kept by master_script erase so you stay connected\nPort %s\n' "$sp" >/etc/ssh/sshd_config.d/00-ms-port.conf
     if sshd -t >>"$MS_LOG" 2>&1; then systemctl daemon-reload; systemctl restart ssh.socket >>"$MS_LOG" 2>&1 || true; systemctl restart ssh >>"$MS_LOG" 2>&1 || true; ok "SSH settings restored (port $sp kept)."; fi
   fi
+  backup_schedule off >/dev/null 2>&1; heal_schedule off >/dev/null 2>&1
+  rm -rf "$MS_BKP" /etc/update-motd.d/99-master-script /etc/logrotate.d/ms-privacy /etc/systemd/journald.conf.d/ms-privacy.conf
   rm -f "$MS_SYSCTL" /etc/apt/apt.conf.d/52ms-unattended; sysctl --system >/dev/null 2>&1 || true
   rm -rf "${MS_ETC:?}" "${MS_OPT:?}"
   apt-get autoremove -y -q >>"$MS_LOG" 2>&1 || true
@@ -2021,49 +2704,71 @@ erase_all() {
 }
 
 # =============================================================================
-#  MAIN MENU
+#  FIRST RUN · MAIN MENU · UNATTENDED · ENTRY POINT
 # =============================================================================
-main_menu() {
-  local c nxt
-  while true; do
-    dashboard
-    nxt="$(next_stage)"
-    printf '\n  %sMAIN MENU%s\n' "$C_BOLD" "$C_0"
-    printf '   1) Install / continue setup %s\n' "$C_D(next: ${STAGE_TITLE[$nxt]:-all done})$C_0"
-    cat <<EOF
-   2) Jitsi Meet        – users & service
-   3) ownCloud          – users, apps, backup
-   4) OpenVPN           – clients
-   5) WireGuard         – web UI & peers
-   6) Firewall (UFW)    – rules
-   7) fail2ban          – jails & bans
-   8) Certificates      – list & renew
-   9) Uninstall one component
-   ${C_R}x) ERASE EVERYTHING${C_0}
-   l) Logs (all components)
-   h) Hardening / SSH   r) Refresh   q) Quit
+first_run() {
+  [[ -n "$(state_get FIRST_RUN_DONE)" ]] && return 0
+  state_set FIRST_RUN_DONE 1
+  gate_ok harden && return 0
+  title "Welcome"
+  cat <<'EOF'
+  Two recommended first steps (both optional, both available later):
+    • Secure the server: firewall, fail2ban, SSH hardening, automatic updates
+    • Encrypted daily backups
+
 EOF
-    read -r -p "  Choose [1-9/x/h/r/l/q]: " c || exit 0
+  if yn "" "Secure this server now?" yes "about 2 minutes"; then run_stage harden; pause; fi
+  if yn "" "Set up encrypted daily backups now?" yes "you keep the only key"; then backup_setup && backup_schedule on 03:30; pause; fi
+}
+
+main_menu() {
+  local c
+  first_run
+  resume_check
+  while true; do
+    header
+    menu_line 1 jitsi; menu_line 2 owncloud; menu_line 3 openvpn; menu_line 4 wireguard
+    comp_status harden; printf '   5) %-15s %s %s%s%s\n' "Firewall & SSH" "$(status_icon)" "$C_D" "$SMSG" "$C_0"
+    printf '   6) %-15s %s\n' "fail2ban" "$(f2b_summary)"
+    printf '   7) Certificates\n   8) Logs\n'
+    printf '   9) Backups & restore  %s\n' "$(backup_ready && echo "${C_D}encrypted · daily ${C_0}${C_D}$(state_get BKP_DAILY || true)${C_0}" || echo "${C_D}not set up${C_0}")"
+    printf '  10) Tools\n  11) %sERASE EVERYTHING%s\n   0) Exit\n' "$C_R" "$C_0"
+    shared_line
+    choose c 11
     case "$c" in
-      1) menu_install ;;  2) menu_jitsi ;;  3) menu_owncloud ;;  4) menu_openvpn ;;  5) menu_wireguard ;;
-      6) menu_firewall ;; 7) menu_fail2ban ;; 8) menu_certs ;; 9) menu_uninstall ;;
-      x|X) menu_erase ;; h|H) menu_harden ;; l|L) menu_logs ;; r|R) : ;;
-      q|Q|0) echo; ok "Bye."; exit 0 ;;
-      *) warn "Unknown choice." ;;
+      1) menu_jitsi ;; 2) menu_owncloud ;; 3) menu_openvpn ;; 4) menu_wireguard ;;
+      5) menu_security ;; 6) menu_fail2ban ;; 7) menu_certs ;; 8) menu_logs ;;
+      9) menu_backups ;; 10) menu_tools ;; 11) menu_erase ;;
+      0) echo; ok "Bye."; exit 0 ;;
     esac
   done
 }
 
+unattended_run() {   # driven by --config answers file
+  local comps s rc=0
+  comps="$(answer COMPONENTS || true)"
+  title "Unattended install"
+  if [[ "$(answer SECURE || echo no)" =~ ^(1|y|yes|YES|true)$ ]] && ! gate_ok harden; then run_stage harden || rc=1; fi
+  for s in $comps; do
+    [[ " ${APPS[*]} " == *" $s "* ]] || { warn "Unknown component in COMPONENTS: $s"; continue; }
+    app_installed "$s" && { ok "${STAGE_TITLE[$s]} already installed."; continue; }
+    run_stage "$s" || rc=1
+  done
+  echo; for s in "${APPS[@]}"; do menu_line "-" "$s"; done
+  return $rc
+}
+
 usage() {
   cat <<EOF
-master_script.sh v$MS_VERSION — guided, gated setup for Ubuntu Server 24.04 / 26.04
+master_script.sh v$MS_VERSION — guided server setup for Ubuntu Server 24.04 / 26.04
 
-  sudo bash master_script.sh            interactive menu (status dashboard first)
-  sudo bash master_script.sh --status   print the status dashboard and exit
-  bash master_script.sh --help          this help
-  bash master_script.sh --version       print version
+  sudo bash master_script.sh                 guided menu (numbers only; Enter = 0 = back)
+  sudo bash master_script.sh --status        print the status and exit
+  sudo bash master_script.sh --config FILE   unattended install from an answers file
+  bash master_script.sh --help | --version
 
-State: $MS_ETC   Apps: $MS_OPT   Log: $MS_LOG
+  The menu runs inside tmux: if SSH drops it keeps running; run the same command
+  again to return to it. Leave it running on purpose with Ctrl+B then D.
 EOF
 }
 
@@ -2073,15 +2778,24 @@ main() {
     -v|--version) echo "$MS_VERSION"; exit 0 ;;
   esac
   [[ $EUID -eq 0 ]] || { err "Run as root: sudo bash $0"; exit 1; }
-  [[ "$(os_id)" == ubuntu ]] || warn "This script targets Ubuntu Server 24.04 / 26.04 (detected: $(os_id) $(os_version))."
   ms_init_dirs
-  trap 'echo; warn "Interrupted."; exit 130' INT
-  log "==== start v$MS_VERSION ${1:-} ===="
   case "${1:-}" in
-    --status) dashboard; exit 0 ;;
-    "") main_menu ;;
+    --heal)   exec 9>"$MS_LOCK"; flock -n 9 || exit 0; heal_once; exit 0 ;;
+    --backup) backup_all >>"$MS_LOG" 2>&1; exit $? ;;
+    --status) header; for s in "${APPS[@]}"; do menu_line "-" "$s"; done; comp_status harden; printf '   -) %-15s %s %s\n' "Firewall & SSH" "$(status_icon)" "$SMSG"; exit 0 ;;
+    --config) [[ -n "${2:-}" ]] || { usage; exit 1; }; load_answers "$2" || exit 1 ;;
+    "") ;;
     *) usage; exit 1 ;;
   esac
+  [[ "$(os_id)" == ubuntu ]] || warn "This script targets Ubuntu Server 24.04 / 26.04 (detected: $(os_id) $(os_version))."
+  enter_tmux "$@"
+  take_lock "${1:-menu}"
+  trap 'echo; warn "Interrupted."; exit 130' INT
+  log "==== start v$MS_VERSION ===="
+  install_self
+  repair_apt
+  if [[ -n "${MS_UNATTENDED:-}" ]]; then unattended_run; exit $?; fi
+  main_menu
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
