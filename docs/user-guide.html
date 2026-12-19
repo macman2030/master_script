@@ -73,7 +73,7 @@ footer{font-size:14px;color:var(--mute)}
  <div class="in">
   <h1>Master script: a private communication server, guided by numbers</h1>
   <p>One file, <code>master_script.sh</code>, turns a fresh Ubuntu Server 24.04 or 26.04 into video meetings (Jitsi), file sharing (ownCloud) and two VPNs (OpenVPN, WireGuard). It's secured with a firewall and fail2ban, backed up with encryption only you can open, and run from simple numbered menus where Enter always means Back.</p>
-  <p class="note">master_script.sh v3.0.0 · Ubuntu Server 24.04 / 26.04</p>
+  <p class="note">master_script.sh v3.1.0 · Ubuntu Server 24.04 / 26.04</p>
   <ol class="pipe">
    <li><b>Jitsi Meet</b><span>meetings · own certificate</span></li>
    <li><b>ownCloud</b><span>files · own certificate</span></li>
@@ -152,7 +152,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
    </div>
   </div>
   <pre class="term" aria-label="Example main screen"><span class="c">╔══════════════════════════════════════════════════╗
-║  MASTER SCRIPT v3.0.0 | Ubuntu 24.04 | server    ║
+║  MASTER SCRIPT v3.1.0 | Ubuntu 24.04 | server    ║
 ╚══════════════════════════════════════════════════╝</span>
    1) Jitsi Meet      <span class="g">✅</span> meet.example.com · 4 containers
    2) ownCloud        <span class="y">⚠ </span> cloud.example.com · cert 9 days
@@ -224,9 +224,13 @@ sudo bash master_script.sh --status         # status only</pre></div>
     ├── 5) Firewall &amp; SSH (optional, never blocks components)
     │     1 Secure the server (UFW on, SSH first · Docker/UFW fix ★ · fail2ban
     │       · SSH hardening ★ · automatic updates ★)
-    │     2 Firewall rules: show with owner · by component · add custom · delete
-    │       (SSH-lockout protected) · SSH only from my IP · re-apply
-    │     3 SSH settings (port, key-only) · 4 Automatic security updates · 0 Back
+    │     2 Firewall on / off &amp; status (ON checks SSH first · OFF needs "OFF" typed)
+    │     3 Firewall rules — who can reach which port
+    │         1 Raw rules · 2 By component · 3 Open a port or range (everyone / chosen IPs ★)
+    │         4 Restrict a port to chosen IPs: 1 Add IP · 2 Remove IP · 3 Open to everyone
+    │         5 Block an IP (all ports ★ / one port) · 6 Unblock · 7 Delete a rule
+    │         8 Re-apply (keeps allow-lists and blocks) · 0 Back
+    │     4 SSH settings (port, key-only) · 5 Automatic security updates · 0 Back
     ├── 6) fail2ban (installs itself if missing)
     │     1 Status · 2 Banned IPs · 3 Unban · 4 Ban · 5 Whitelist · 6 Remove from whitelist
     │     7 Ban settings · 8 Enable/disable a jail · 9 fail2ban log · 0 Back
@@ -272,7 +276,15 @@ sudo bash master_script.sh --status         # status only</pre></div>
 
 <section class="band alt" id="firewall">
  <div class="in">
-  <h2>Every firewall rule has an owner, and shared ports are never removed by mistake</h2>
+  <h2>You decide who can reach each port; every rule has an owner</h2>
+  <p><b>Firewall &amp; SSH › 3) Firewall rules</b> opens with an overview of every open port, who may reach it, and its owner. Restrict any port to chosen IPs or networks (an allow-list); everyone else is refused, because the default is <i>deny incoming</i>. Blocks always come first. Port ranges such as <code>40000-40100/udp</code> work too. <b>2) Firewall on / off &amp; status</b> switches the firewall itself.</p>
+  <pre style="margin:16px 0">    PORT             WHO CAN REACH IT                             OWNER
+    22/tcp           only 203.0.113.7, 198.51.100.0/24            SSH
+    443/tcp          everyone                                     web proxy
+    10000/udp        only 203.0.113.0/24                          Jitsi
+    40000-40100/udp  only 198.51.100.9                            custom
+    BLOCKED          192.0.2.66 → all ports                       block</pre>
+  <p>Allow-lists belong to the port, so reinstalling a component or re-applying rules keeps them, and Docker route rules follow them too. Lockout protection: restricting SSH always keeps your current IP; your own IP can't be removed from SSH or blocked; the last SSH rule can't be deleted; switching the firewall on allows SSH first; switching it off needs <code>OFF</code> typed.</p>
   <p>Components add their rules when they install. When one is uninstalled, its rules are removed <b>only if no other installed component still uses the same port</b>. The firewall itself is switched on only by <b>Firewall &amp; SSH › Secure the server</b>, with SSH allowed first. Until then, rules are saved and wait.</p>
   <div class="scroll">
   <table class="stack">
@@ -284,6 +296,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
     <tr><td>1194/udp (or chosen)</td><td>OpenVPN</td><td>no other component claims it</td></tr>
     <tr><td>51820/udp (or chosen)</td><td>WireGuard</td><td>no other component claims it</td></tr>
     <tr><td>your own rules</td><td>custom</td><td>never automatically</td></tr>
+    <tr><td>blocks</td><td>block</td><td>never automatically (6) Unblock)</td></tr>
    </tbody>
   </table>
   </div>
@@ -445,6 +458,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
    <tbody>
     <tr><td>Code quality</td><td class="pass">Passed</td><td>shellcheck at every level and bash -n: no findings</td></tr>
     <tr><td>Helpers</td><td class="pass">51 / 51</td><td>Numbers + Enter = 0, 0 = back, answers file never executed, secrets not logged, firewall ownership, privacy checks</td></tr>
+    <tr><td>Firewall (v3.1.0)</td><td class="pass">25 / 25</td><td>Real UFW rules: allow-lists incl. Docker route rules, re-apply keeps them, SSH keeps your IP, last-IP and self-block refused, ranges, blocks first, unblock, delete protection, ownership on uninstall, on/off screen</td></tr>
     <tr><td>Menus</td><td class="pass">Passed</td><td>Scripted walk through every main-menu entry, invalid input, both erase cancellations</td></tr>
     <tr><td>ownCloud end to end</td><td class="pass">Passed</td><td>Real containers: guided install, encrypted backup, uninstall with data deletion, restore with the private key (users back), self-healing, rollback</td></tr>
     <tr><td>Nginx, fail2ban, UFW, SSH configs</td><td class="pass">Passed</td><td>nginx -t, fail2ban -t and fail2ban-regex, UFW dry runs, sshd -T</td></tr>
@@ -455,7 +469,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
  </div>
 </section>
 
-<footer class="band"><div class="in">User guide for master_script.sh v3.0.0</div></footer>
+<footer class="band"><div class="in">User guide for master_script.sh v3.1.0</div></footer>
 
 <script>
 {

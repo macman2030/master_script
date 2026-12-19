@@ -66,7 +66,7 @@ questions, using an answers file. That's optional; see *Answers file* below.
 
 ```
 ╔══════════════════════════════════════════════════════════════╗
-║  MASTER SCRIPT v3.0.0 | Ubuntu 24.04 | server                ║
+║  MASTER SCRIPT v3.1.0 | Ubuntu 24.04 | server                ║
 ╚══════════════════════════════════════════════════════════════╝
    1) Jitsi Meet      ✅ meet.example.com · 4 containers
    2) ownCloud        ⚠  cloud.example.com · certificate expires in 9 days
@@ -103,7 +103,43 @@ never stored**.
 
 ---
 
-## Firewall rules belong to components
+## Firewall: who can reach which port
+
+**Main menu › 5) Firewall & SSH** has everything for the firewall:
+
+```
+5) Firewall & SSH
+   1) Secure the server (guided)
+   2) Firewall on / off & status
+        Status ✅ ON / ❌ OFF · defaults · "9 (5 open to everyone · 3 restricted · 1 block)"
+        1) Turn the firewall ON (your SSH port is checked first) / OFF (type OFF)
+   3) Firewall rules — who can reach which port
+        PORT       WHO CAN REACH IT                    OWNER
+        22/tcp     only 203.0.113.7, 198.51.100.0/24   SSH
+        443/tcp    everyone                            web proxy
+        10000/udp  everyone                            Jitsi
+        BLOCKED    192.0.2.66 → all ports              block
+        1) Show the raw rules        5) Block an IP or network (all ports / one port)
+        2) Rules by component        6) Unblock an IP or network
+        3) Open a port (or range)    7) Delete a rule
+        4) Restrict a port to chosen IPs (allow-list: add / remove / open to everyone)
+        8) Re-apply rules for installed components (keeps allow-lists and blocks)
+   4) SSH settings · 5) Automatic security updates
+```
+
+- **Allow-lists belong to a port.** Restrict a port to chosen IPs or networks and everyone else is
+  refused, because the firewall's default is *deny incoming*. Reinstalling a component or
+  re-applying rules keeps the restriction; Docker route rules follow it too.
+- **Blocks are placed first**, so a blocked IP stays blocked even on a port open to everyone.
+- **Port ranges** are supported, e.g. `40000-40100/udp`.
+- **Lockout protection:**
+  - restricting the SSH port always keeps the IP you're connected from
+  - your own IP can't be removed from the SSH list or blocked
+  - the last SSH rule can't be deleted
+  - turning the firewall on allows SSH first
+  - turning it off needs `OFF` typed and leaves a local alert
+
+### Rules belong to components
 
 Every rule carries its owner (`ms:<component>`). Rules are added when a component installs
 and removed when it is uninstalled, **unless another installed component still uses the same
@@ -117,6 +153,7 @@ port**.
 | 1194/udp | OpenVPN | no other component claims it |
 | 51820/udp | WireGuard | no other component claims it |
 | your own rules | custom | never automatically |
+| blocks | block | never automatically (6) Unblock) |
 
 Uninstall shows exactly what happens before you confirm:
 
@@ -128,8 +165,8 @@ Its data:  1) Keep the data ★   2) Delete the data   0) Back (cancel)
 Type jitsi to confirm:
 ```
 
-The firewall is switched on only by **Firewall & SSH › Secure the server**, never by a component.
-SSH is always allowed first, and the last SSH rule can't be deleted.
+The firewall is switched on only from **Firewall & SSH** (Secure the server, or on/off), never by a
+component.
 
 ---
 
