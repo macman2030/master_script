@@ -14,7 +14,7 @@
 #               bash master_script.sh --help
 # =============================================================================
 
-MS_VERSION="3.0.0"
+MS_VERSION="3.1.0"
 
 # ---- paths (overridable for testing) ----------------------------------------
 MS_ETC="${MS_ETC:-/etc/master_script}"
@@ -409,18 +409,34 @@ resume_check() {
 ufw_active() { ufw status 2>/dev/null | grep -q '^Status: active'; }
 
 # ufw_open comp port proto [source]
+# ---- per-port allow-lists: ACL_<port>_<proto>="ip ip/cidr …" (empty = everyone)
+acl_key() { local p="${1//:/-}"; echo "ACL_${p}_$2"; }
+acl_get() { state_get "$(acl_key "$1" "$2")"; }
+acl_set() { local k; k="$(acl_key "$1" "$2")"; if [[ -n "$3" ]]; then state_set "$k" "$3"; else state_del "$k"; fi; }
+
+# ufw_open comp port proto [source] → with no source, honours the port's allow-list
 ufw_open() {
-  local comp="$1" port="$2" proto="$3" src="${4:-any}"
-  if [[ "$src" == "any" ]]; then
+  local comp="$1" port="$2" proto="$3" src="${4:-any}" acl ip
+  if [[ "$src" == any ]]; then
+    acl="$(acl_get "$port" "$proto")"
+    if [[ -n "$acl" ]]; then
+      for ip in $acl; do ufw allow proto "$proto" from "$ip" to any port "$port" comment "ms:$comp" >>"$MS_LOG" 2>&1; done
+      return 0
+    fi
     ufw allow proto "$proto" to any port "$port" comment "ms:$comp" >>"$MS_LOG" 2>&1
   else
     ufw allow proto "$proto" from "$src" to any port "$port" comment "ms:$comp" >>"$MS_LOG" 2>&1
   fi
 }
-# Forward rule so a Docker-published port passes the DOCKER-USER filter
+# Forward rule so a Docker-published port passes the DOCKER-USER filter (allow-list aware)
 ufw_route_open() {
-  local comp="$1" port="$2" proto="$3"
-  ufw route allow proto "$proto" from any to any port "$port" comment "ms:$comp" >>"$MS_LOG" 2>&1
+  local comp="$1" port="$2" proto="$3" acl ip
+  acl="$(acl_get "$port" "$proto")"
+  if [[ -n "$acl" ]]; then
+    for ip in $acl; do ufw route allow proto "$proto" from "$ip" to any port "$port" comment "ms:$comp" >>"$MS_LOG" 2>&1; done
+  else
+    ufw route allow proto "$proto" from any to any port "$port" comment "ms:$comp" >>"$MS_LOG" 2>&1
+  fi
 }
 
 # ufw_specs tag → the rules of one component, as "ufw show added" prints them
@@ -451,9 +467,44 @@ ufw_has() { [[ -n "$(ufw_specs "$1")" ]]; }
 # spec_port "ufw allow 10000/udp comment …" → "10000/udp" (empty if no single port)
 spec_port() {
   local s="$1"
-  if [[ "$s" =~ (allow|deny|limit)\ ([0-9]+)/(tcp|udp)( |$) ]]; then echo "${BASH_REMATCH[2]}/${BASH_REMATCH[3]}"
-  elif [[ "$s" =~ port\ ([0-9]+)\ proto\ (tcp|udp) ]]; then echo "${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"; fi
+  if [[ "$s" =~ (allow|deny|limit)\ ([0-9:]+)/(tcp|udp)( |$) ]]; then echo "${BASH_REMATCH[2]}/${BASH_REMATCH[3]}"
+  elif [[ "$s" =~ port\ ([0-9:]+)\ proto\ (tcp|udp) ]]; then echo "${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"; fi
 }
+# rule_parse "ufw … comment 'ms:x'" → R_ACT allow|deny|limit · R_ROUTE 0|1 · R_SRC any|ip · R_PORT n|a:b|ALL · R_PROTO · R_OWNER
+rule_parse() {
+  local s="${1#ufw }" pp
+  R_ROUTE=0; [[ "$s" == route\ * ]] && { R_ROUTE=1; s="${s#route }"; }
+  R_ACT="${s%% *}"
+  R_SRC=any; [[ "$s" =~ from\ ([^ ]+) ]] && R_SRC="${BASH_REMATCH[1]}"
+  pp="$(spec_port "$1")"
+  if [[ -n "$pp" ]]; then R_PORT="${pp%/*}"; R_PROTO="${pp#*/}"; else R_PORT=ALL; R_PROTO=any; fi
+  R_OWNER="$(sed -nE "s/.*comment 'ms:([a-z]+)'.*/\1/p" <<<"$1")"; R_OWNER="${R_OWNER:-other}"
+}
+# port_rule_owner port proto → owner tag of the first allow rule for that port (else custom)
+port_rule_owner() {
+  local line
+  while IFS= read -r line; do
+    rule_parse "$line"
+    [[ "$R_ACT" == allow && "$R_PORT" == "$1" && "$R_PROTO" == "$2" ]] && { echo "$R_OWNER"; return; }
+  done < <(ufw show added 2>/dev/null | grep '^ufw ')
+  echo custom
+}
+# fw_apply_port owner port proto → rewrites that port's allow rules from its allow-list
+fw_apply_port() {
+  local owner="$1" port="$2" proto="$3" line had_route=0 specs=()
+  mapfile -t specs < <(ufw_specs "$owner")
+  for line in "${specs[@]}"; do
+    rule_parse "$line"
+    [[ "$R_ACT" == allow && "$R_PORT" == "$port" && "$R_PROTO" == "$proto" ]] || continue
+    (( R_ROUTE )) && had_route=1
+    ufw_delete_spec "$line"
+  done
+  ufw_open "$owner" "$port" "$proto"
+  (( had_route )) && ufw_route_open "$owner" "$port" "$proto"
+  return 0
+}
+my_ip() { local ip="${SSH_CLIENT%% *}"; echo "${ip:-}"; }
+
 # ufw_close_owned comp → removes the component's rules, but KEEPS a rule whose
 # port another installed component still claims; prints what it did
 ufw_close_owned() {
@@ -903,6 +954,7 @@ harden_ssh() {
   ask_port new ssh SSH_PORT "SSH" "$cur" tcp || return 1
   state_set SSH_PORT "$new"
   if [[ "$new" != "$cur" ]]; then
+    [[ -n "$(acl_get "$cur" tcp)" ]] && acl_set "$new" tcp "$(acl_get "$cur" tcp)"   # keep who may reach SSH
     ufw_open ssh "$new" tcp; ok "Firewall: allowed $new/tcp for SSH (old port $cur stays open until you confirm)."
   fi
 
@@ -925,7 +977,7 @@ harden_ssh() {
   if [[ "$new" != "$cur" ]]; then
     echo "    ${C_Y}Test now in a NEW terminal:  ssh -p $new <user>@$(public_ip)${C_0}"
     if yn SSH_PORT_TESTED "Did logging in on port $new work?" no; then
-      ufw_close_port ssh "$cur" tcp; port_claim ssh "$new/tcp"; ok "Closed old SSH port $cur."
+      ufw_close_port ssh "$cur" tcp; acl_set "$cur" tcp ""; port_claim ssh "$new/tcp"; ok "Closed old SSH port $cur."
     else
       port_claim ssh "$cur/tcp $new/tcp"
       warn "Old port $cur stays open. Remove it later in Firewall menu once port $new works."
@@ -1003,8 +1055,8 @@ stage_harden() {
 VERIFY_MSG=""
 verify_harden() {
   local sp; sp="$(ssh_port)"
-  ufw_active || { VERIFY_MSG="UFW is not active."; return 1; }
-  ufw status | grep -qE "^$sp/tcp .*ALLOW" || { VERIFY_MSG="No UFW rule allows SSH port $sp."; return 1; }
+  ufw_active || { VERIFY_MSG="firewall is OFF"; return 1; }
+  ufw status | grep -qE "^$sp/tcp .*ALLOW" || { VERIFY_MSG="No firewall rule allows SSH port $sp."; return 1; }
   systemctl is-active --quiet fail2ban || { VERIFY_MSG="fail2ban is not running."; return 1; }
   f2b_jails | grep -qx sshd || { VERIFY_MSG="fail2ban sshd jail is not active."; return 1; }
   port_busy "$sp" tcp || { VERIFY_MSG="SSH is not listening on $sp."; return 1; }
@@ -2464,75 +2516,257 @@ EOF
 # =============================================================================
 #  FIREWALL & SSH
 # =============================================================================
-rule_owner() { local t; t="$(sed -nE "s/.*comment 'ms:([a-z]+)'.*/\1/p" <<<"$1")"; case "$t" in web) echo "web proxy";; ssh) echo "SSH";; custom) echo "custom";; "") echo "-";; *) echo "${STAGE_TITLE[$t]:-$t}";; esac; }
+rule_owner() { local t; t="$(sed -nE "s/.*comment 'ms:([a-z]+)'.*/\1/p" <<<"$1")"; case "$t" in web) echo "web proxy";; ssh) echo "SSH";; custom) echo "custom";; block) echo "block";; "") echo "-";; *) echo "${STAGE_TITLE[$t]:-$t}";; esac; }
+owner_label() { case "$1" in web) echo "web proxy";; ssh) echo "SSH";; custom|block|other) echo "$1";; *) echo "${STAGE_TITLE[$1]:-$1}";; esac; }
+
 menu_security() {
   local c
   while true; do
     title "Firewall & SSH"
     if gate_ok harden; then if verify_harden; then ok "$VERIFY_MSG"; else warn "$VERIFY_MSG"; fi
-    else warn "Not secured yet: the firewall is off (component rules are saved and apply once you run 1)."; fi
+    else warn "Not secured yet: the firewall is off (component rules are saved and apply once it's on)."; fi
     command -v sshd >/dev/null && printf '  SSH: port %s · password login %s · root %s\n' "$(ssh_port)" \
         "$(sshd -T 2>/dev/null | awk '$1=="passwordauthentication"{print $2}')" "$(sshd -T 2>/dev/null | awk '$1=="permitrootlogin"{print $2}')"
     printf '  Docker/UFW leak fix: %s · automatic updates: %s\n\n' "$(docker_ufw_fix_present && echo on || echo off)" "$(systemctl is-enabled unattended-upgrades 2>/dev/null || echo off)"
     echo "    1) Secure the server (guided: firewall, fail2ban, SSH, updates) $( gate_ok harden || echo "$STAR")"
-    echo "    2) Firewall rules"
-    echo "    3) SSH settings (port, key-only login)"
-    echo "    4) Automatic security updates"
+    echo "    2) Firewall on / off & status"
+    echo "    3) Firewall rules (who can reach which port)"
+    echo "    4) SSH settings (port, key-only login)"
+    echo "    5) Automatic security updates"
     echo "    0) Back"
-    choose c 4
+    choose c 5
     case "$c" in
       1) run_stage harden; pause ;;
-      2) menu_firewall ;;
-      3) preflight && harden_ssh; pause ;;
-      4) preflight && harden_unattended; pause ;;
+      2) fw_onoff_menu ;;
+      3) menu_firewall ;;
+      4) preflight && harden_ssh; pause ;;
+      5) preflight && harden_unattended; pause ;;
       0) return ;;
     esac
   done
 }
-menu_firewall() {
-  command -v ufw >/dev/null || { warn "UFW is not installed yet (installs with any component or with Secure the server)."; pause; return; }
-  local c p proto src n sp t out spec specs
+
+# ---- on / off & status -------------------------------------------------------
+fw_counts() {   # → "N (a open to everyone · b restricted · c blocks)"
+  local line all=0 open=0 restr=0 blk=0; declare -A seen=()
+  while IFS= read -r line; do
+    rule_parse "$line"; (( R_ROUTE )) && continue
+    case "$R_ACT" in
+      deny) blk=$((blk+1)) ;;
+      allow) [[ -n "${seen[$R_PORT/$R_PROTO]:-}" ]] && continue; seen[$R_PORT/$R_PROTO]=1
+             if [[ -n "$(acl_get "$R_PORT" "$R_PROTO")" || "$R_SRC" != any ]]; then restr=$((restr+1)); else open=$((open+1)); fi ;;
+    esac
+  done < <(ufw show added 2>/dev/null | grep '^ufw ')
+  all=$((open+restr+blk)); echo "$all ($open open to everyone · $restr restricted to chosen IPs · $blk block(s))"
+}
+fw_onoff_menu() {
+  local c a sp
+  command -v ufw >/dev/null || { preflight || { pause; return; }; }
   while true; do
-    title "Firewall rules"; ufw status | head -n1 | sed 's/^/  /'
-    ufw_active || echo "  ${C_Y}The firewall is off: rules are saved and apply once you run Secure the server.${C_0}"
-    echo
-    echo "    1) Show all rules (with owner)       4) Delete a rule"
-    echo "    2) Rules by component                5) Allow SSH only from my IP"
-    echo "    3) Add a custom rule                 6) Re-apply rules for installed components"
+    title "Firewall on / off & status"
+    if ufw_active; then echo "  Status:   ${C_G}✅ ON${C_0}"; else echo "  Status:   ${C_R}❌ OFF${C_0} — rules are saved but not enforced"; fi
+    printf '  Defaults: %s\n' "$(ufw status verbose 2>/dev/null | sed -n 's/^Default: //p' | sed 's/(incoming)/in/; s/(outgoing)/out/; s/(routed)/routed/')"
+    ufw_active || printf '  Defaults: incoming deny · outgoing allow (applied when switched on)\n'
+    printf '  Rules:    %s\n\n' "$(fw_counts)"
+    if ufw_active; then echo "    1) Turn the firewall OFF (type OFF to confirm — every port opens)"
+    else echo "    1) Turn the firewall ON (your SSH port is checked first) $STAR"; fi
     echo "    0) Back"
-    choose c 6
-    case "$c" in
-      1) ufw show added 2>/dev/null | grep '^ufw ' | while IFS= read -r spec; do printf '    %-50s owner: %s\n' "$(sed "s/^ufw //; s/ comment 'ms:.*'//" <<<"$spec")" "$(rule_owner "$spec")"; done; pause ;;
-      2) for t in ssh web jitsi owncloud openvpn wireguard custom; do printf '  %s%s%s\n' "$C_BOLD" "$( [[ $t == web ]] && echo 'web proxy (80/443)' || echo "${STAGE_TITLE[$t]:-$t}")" "$C_0"; out="$(ufw_specs "$t")"; if [[ -n "$out" ]]; then printf '%s\n' "$out" | sed "s/^ufw /     /; s/ comment 'ms:.*'//"; else echo "     (none)"; fi; done; pause ;;
-      3) ask p "" "Port" || continue; valid_port "$p" || { warn "Invalid port."; pause; continue; }
-         PICK_ZERO="Default (TCP)"; pick n "" "Protocol:" "TCP $STAR" "UDP"; [[ "$n" == 2 ]] && proto=udp || proto=tcp
-         ask src "" "Allowed source (any, or IP/CIDR)" "any" || continue; [[ "$src" == any ]] || valid_ipcidr "$src" || { warn "Invalid source."; pause; continue; }
-         ufw_open custom "$p" "$proto" "$src" && ok "Allowed $p/$proto from $src (owner: custom)"; pause ;;
-      4) mapfile -t specs < <(ufw show added 2>/dev/null | grep '^ufw ')
-         (( ${#specs[@]} == 0 )) && { info "No rules."; pause; continue; }
-         for n in "${!specs[@]}"; do printf '    %2d) %-48s owner: %s\n' $((n+1)) "$(sed "s/^ufw //; s/ comment 'ms:.*'//" <<<"${specs[$n]}")" "$(rule_owner "${specs[$n]}")"; done
-         echo "     0) Back"; choose n "${#specs[@]}" "Rule to delete"; (( n == 0 )) && continue
-         spec="${specs[$((n-1))]}"; sp="$(ssh_port)"
-         if [[ "$spec" =~ (^ufw allow ${sp}/tcp|port ${sp} proto tcp) ]] && (( $(printf '%s\n' "${specs[@]}" | grep -cE "^ufw allow ${sp}/tcp|port ${sp} proto tcp") <= 1 )); then
-           err "That's the only rule allowing SSH — refusing (you'd be locked out)."; pause; continue
-         fi
-         yn "" "Delete: ${spec#ufw }?" no && ufw_delete_spec "$spec" && ok "Deleted."; pause ;;
-      5) fw_ssh_myip; pause ;;
-      6) fw_reapply; pause ;;
-      0) return ;;
-    esac
+    choose c 1; (( c == 0 )) && return
+    sp="$(ssh_port)"
+    if ufw_active; then
+      read -r -p "  Type OFF to switch the firewall off (anything else cancels): " a || true
+      [[ "$a" == OFF ]] || { ok "Cancelled — the firewall stays on."; pause; continue; }
+      run "Switching the firewall off" ufw disable; warn "Every port is now reachable. Turn it back on soon."; alert "Firewall was switched off by hand"
+    else
+      fw_ssh_guard "$sp"
+      ufw default deny incoming >>"$MS_LOG" 2>&1; ufw default allow outgoing >>"$MS_LOG" 2>&1
+      run "Switching the firewall on" ufw --force enable && ok "Firewall ON. SSH $sp/tcp allowed for $( [[ -n "$(acl_get "$sp" tcp)" ]] && echo "$(acl_get "$sp" tcp)" || echo everyone)."
+    fi
+    pause
   done
 }
-fw_ssh_myip() {
-  local ip sp line; ip="${SSH_CLIENT%% *}"; sp="$(ssh_port)"
-  ask ip "" "Your IP address (or CIDR)" "$ip" || return; valid_ipcidr "$ip" || { warn "Invalid IP."; return; }
-  ufw_open ssh "$sp" tcp "$ip"; ok "Allowed SSH $sp/tcp from $ip."
-  warn "Only remove the 'from anywhere' SSH rule if your IP never changes — or you'll be locked out."
-  if yn "" "Remove the SSH rule that allows everyone?" no "safer to keep it"; then
-    while IFS= read -r line; do [[ "$line" == "ufw allow $sp/tcp comment 'ms:ssh'" ]] && ufw_delete_spec "$line"; done < <(ufw_specs ssh)
-    ok "SSH now only from $ip."
+# fw_ssh_guard port → makes sure the SSH port is allowed (and you, if it's restricted)
+fw_ssh_guard() {
+  local sp="$1" me acl; me="$(my_ip)"; acl="$(acl_get "$sp" tcp)"
+  if [[ -n "$acl" && -n "$me" ]] && ! acl_has_ip "$acl" "$me"; then acl_set "$sp" tcp "$acl $me"; info "Added your current IP $me to the SSH allow-list."; fi
+  if ! ufw show added 2>/dev/null | grep -qE "^ufw allow (${sp}/tcp|.*port ${sp} proto tcp)"; then
+    ufw_open ssh "$sp" tcp; port_claim ssh "$sp/tcp"; ok "Allowed SSH $sp/tcp first."
   fi
 }
+acl_has_ip() { local x; for x in $1; do [[ "$x" == "$2" ]] && return 0; done; return 1; }
+
+# ---- rules -------------------------------------------------------------------
+fw_overview() {   # one line per port: who can reach it, owner; then blocks
+  local line key; declare -A src=() own=() order=()
+  local n=0 blocks=()
+  while IFS= read -r line; do
+    rule_parse "$line"; (( R_ROUTE )) && continue
+    if [[ "$R_ACT" == deny ]]; then blocks+=("$R_SRC → $( [[ $R_PORT == ALL ]] && echo 'all ports' || echo "$R_PORT/$R_PROTO")"); continue; fi
+    key="$R_PORT/$R_PROTO"
+    [[ -z "${own[$key]:-}" ]] && { own[$key]="$R_OWNER"; order[$n]="$key"; n=$((n+1)); }
+    if [[ "$R_SRC" == any ]]; then src[$key]="everyone"; else [[ "${src[$key]:-}" == everyone ]] || src[$key]="${src[$key]:+${src[$key]}, }$R_SRC"; fi
+  done < <(ufw show added 2>/dev/null | grep '^ufw ')
+  printf '    %-16s %-44s %s\n' "PORT" "WHO CAN REACH IT" "OWNER"
+  local i; for (( i=0; i<n; i++ )); do key="${order[$i]}"
+    printf '    %-16s %-44s %s\n' "${key//:/-}" "$( [[ ${src[$key]} == everyone ]] && echo everyone || echo "only ${src[$key]}")" "$(owner_label "${own[$key]}")"; done
+  (( n == 0 )) && echo "    (no open ports)"
+  for line in "${blocks[@]}"; do printf '    %-16s %-44s %s\n' "BLOCKED" "$line" "block"; done
+  ufw_active || echo "    ${C_Y}(firewall is OFF — these rules apply once it's switched on)${C_0}"
+}
+# ask_port_spec VAR_PORT VAR_PROTO → port or range (40000-40100) + protocol; 1 on back
+ask_port_spec() {
+  local _p _c
+  while true; do
+    ask _p "" "Port or range (e.g. 8443 or 40000-40100)" || return 1
+    _p="${_p//-/:}"
+    if [[ "$_p" =~ ^([0-9]+)(:([0-9]+))?$ ]] && valid_port "${BASH_REMATCH[1]}" && { [[ -z "${BASH_REMATCH[3]}" ]] || { valid_port "${BASH_REMATCH[3]}" && (( BASH_REMATCH[3] > BASH_REMATCH[1] )); }; }; then break; fi
+    warn "Enter a port 1–65535 or a range like 40000-40100."
+  done
+  PICK_ZERO="Default (TCP)"; pick _c "" "Protocol:" "TCP $STAR" "UDP"
+  printf -v "$1" '%s' "$_p"; [[ "$_c" == 2 ]] && printf -v "$2" udp || printf -v "$2" tcp
+}
+ask_ip_list() {   # ask_ip_list VAR → one or more IPs/networks (Enter on an empty line = done)
+  local _ip _list=""
+  echo "  Type IPs or networks (e.g. 203.0.113.7 or 198.51.100.0/24). Empty line = done."
+  while true; do
+    read -r -p "  IP/network (Enter = done): " _ip || break
+    [[ -z "$_ip" || "$_ip" == 0 ]] && break
+    valid_ipcidr "$_ip" || { warn "Not an IP or network."; continue; }
+    acl_has_ip "$_list" "$_ip" || _list="${_list:+$_list }$_ip"
+  done
+  printf -v "$1" '%s' "$_list"
+}
+fw_open_port() {
+  local port proto who list owner
+  title "Open a port"
+  ask_port_spec port proto || return
+  owner="$(port_rule_owner "$port" "$proto")"
+  [[ "$owner" != custom ]] && { info "$port/$proto belongs to $(owner_label "$owner") and is already open — use 4) Restrict a port to change who can reach it."; return; }
+  PICK_ZERO="Back"
+  pick who "" "Who may reach ${port//:/-}/$proto?" "Everyone" "Only chosen IPs $STAR"
+  case "$who" in
+    1) acl_set "$port" "$proto" "" ;;
+    2) ask_ip_list list; [[ -z "$list" ]] && { warn "No IP given — nothing changed."; return; }; acl_set "$port" "$proto" "$list" ;;
+    *) return ;;
+  esac
+  fw_apply_port custom "$port" "$proto"
+  state_set PORT_custom "$(echo "$(state_get PORT_custom) $port/$proto" | xargs -n1 | sort -u | xargs)"
+  ok "Opened ${port//:/-}/$proto for $( [[ $who == 1 ]] && echo everyone || echo "$list") (owner: custom)."
+}
+fw_restrict_port() {
+  local ports=() line key c port proto owner acl ip sp me i
+  sp="$(ssh_port)"; me="$(my_ip)"
+  while IFS= read -r line; do
+    rule_parse "$line"; (( R_ROUTE )) && continue; [[ "$R_ACT" == allow && "$R_PORT" != ALL ]] || continue
+    key="$R_PORT/$R_PROTO"; acl_has_ip "${ports[*]}" "$key" || ports+=("$key")
+  done < <(ufw show added 2>/dev/null | grep '^ufw ')
+  title "Restrict a port to chosen IPs"
+  (( ${#ports[@]} == 0 )) && { info "No open ports yet."; return; }
+  for i in "${!ports[@]}"; do
+    port="${ports[$i]%/*}"; proto="${ports[$i]#*/}"; acl="$(acl_get "$port" "$proto")"
+    printf '    %d) %-14s %-26s %s\n' $((i+1)) "${ports[$i]//:/-}" "$(owner_label "$(port_rule_owner "$port" "$proto")")" "$( [[ -n "$acl" ]] && echo "only $acl" || echo "everyone")"
+  done
+  echo "    0) Back"; choose c "${#ports[@]}" "Which port"; (( c == 0 )) && return
+  port="${ports[$((c-1))]%/*}"; proto="${ports[$((c-1))]#*/}"; owner="$(port_rule_owner "$port" "$proto")"
+  while true; do
+    acl="$(acl_get "$port" "$proto")"
+    echo; echo "  ${C_BOLD}${port//:/-}/$proto${C_0} ($(owner_label "$owner")) — reachable by: $( [[ -n "$acl" ]] && echo "only ${acl// /, }" || echo everyone)"
+    echo "    1) Add an allowed IP or network"
+    echo "    2) Remove an allowed IP or network"
+    echo "    3) Open to everyone again"
+    echo "    0) Back"
+    choose c 3
+    case "$c" in
+      1) ask_ip_list ip; [[ -z "$ip" ]] && continue
+         if [[ "$port" == "$sp" && "$proto" == tcp && -n "$me" ]] && ! acl_has_ip "$acl $ip" "$me"; then
+           ip="$ip $me"; info "This is your SSH port: your current IP $me is added too, so you stay connected."; fi
+         acl_set "$port" "$proto" "$(echo "$acl $ip" | xargs -n1 | sort -u | xargs)"
+         fw_apply_port "$owner" "$port" "$proto"; ok "Only ${port//:/-}/$proto: $(acl_get "$port" "$proto")"
+         ufw_active || warn "The firewall is OFF — this applies once it's switched on." ;;
+      2) [[ -z "$acl" ]] && { info "This port is open to everyone; add IPs first."; continue; }
+         local arr; read -r -a arr <<<"$acl"
+         PICK_ZERO="Back"; pick i "" "Remove which?" "${arr[@]}"; (( i == 0 )) && continue
+         ip="${arr[$((i-1))]}"
+         if (( ${#arr[@]} == 1 )); then warn "That's the last allowed IP — use 3) to open the port to everyone, or add another IP first."; continue; fi
+         if [[ "$port" == "$sp" && "$proto" == tcp && "$ip" == "$me" ]]; then err "That's your current connection — refusing (you'd be locked out)."; continue; fi
+         unset "arr[$((i-1))]"; acl_set "$port" "$proto" "${arr[*]}"
+         fw_apply_port "$owner" "$port" "$proto"; ok "Removed $ip." ;;
+      3) [[ -z "$acl" ]] && { info "Already open to everyone."; continue; }
+         yn "" "Open ${port//:/-}/$proto to everyone again?" no || continue
+         acl_set "$port" "$proto" ""; fw_apply_port "$owner" "$port" "$proto"; ok "${port//:/-}/$proto is open to everyone." ;;
+      0) return ;;
+    esac
+  done
+}
+fw_block() {
+  local ip scope port proto me; me="$(my_ip)"
+  title "Block an IP or network"
+  ask ip "" "IP or network to block (e.g. 192.0.2.66 or 192.0.2.0/24)" || return
+  valid_ipcidr "$ip" || { warn "Not an IP or network."; return; }
+  [[ -n "$me" && "$ip" == "$me" ]] && { err "That's your current connection — refusing (you'd be locked out)."; return; }
+  PICK_ZERO="Back"; pick scope "" "Block $ip from:" "All ports $STAR" "One port"
+  case "$scope" in
+    1) run "Blocking $ip on all ports" ufw prepend deny from "$ip" comment "ms:block" ;;
+    2) ask_port_spec port proto || return
+       run "Blocking $ip on ${port//:/-}/$proto" ufw prepend deny proto "$proto" from "$ip" to any port "$port" comment "ms:block" ;;
+    *) return ;;
+  esac
+  ufw_active || warn "The firewall is OFF — the block applies once it's switched on."
+}
+fw_unblock() {
+  local specs=() i n
+  mapfile -t specs < <(ufw_specs block)
+  title "Unblock an IP or network"
+  (( ${#specs[@]} == 0 )) && { info "Nothing is blocked."; return; }
+  for i in "${!specs[@]}"; do rule_parse "${specs[$i]}"; printf '    %d) %-30s %s\n' $((i+1)) "$R_SRC" "$( [[ $R_PORT == ALL ]] && echo 'all ports' || echo "${R_PORT//:/-}/$R_PROTO")"; done
+  echo "    0) Back"; choose n "${#specs[@]}" "Unblock which"; (( n == 0 )) && return
+  ufw_delete_spec "${specs[$((n-1))]}" && ok "Unblocked."
+}
+fw_delete_rule() {
+  local specs=() n spec sp me cnt
+  mapfile -t specs < <(ufw show added 2>/dev/null | grep '^ufw ')
+  (( ${#specs[@]} == 0 )) && { info "No rules."; return; }
+  for n in "${!specs[@]}"; do printf '    %2d) %-52s owner: %s\n' $((n+1)) "$(sed "s/^ufw //; s/ comment 'ms:.*'//" <<<"${specs[$n]}")" "$(rule_owner "${specs[$n]}")"; done
+  echo "     0) Back"; choose n "${#specs[@]}" "Rule to delete"; (( n == 0 )) && return
+  spec="${specs[$((n-1))]}"; sp="$(ssh_port)"; me="$(my_ip)"; rule_parse "$spec"
+  if [[ "$R_ACT" == allow && "$R_PORT" == "$sp" && "$R_PROTO" == tcp && "$R_ROUTE" == 0 ]]; then
+    cnt="$(printf '%s\n' "${specs[@]}" | grep -cE "^ufw allow (${sp}/tcp|.*port ${sp} proto tcp)")"
+    (( cnt <= 1 )) && { err "That's the only rule allowing SSH — refusing (you'd be locked out)."; return; }
+    [[ -n "$me" && "$R_SRC" == "$me" ]] && { err "That rule lets your current connection in — refusing."; return; }
+  fi
+  yn "" "Delete: ${spec#ufw }?" no || return
+  ufw_delete_spec "$spec" && ok "Deleted."
+  # keep the allow-list in step with a deleted "from IP" rule
+  if [[ "$R_ACT" == allow && "$R_SRC" != any && -n "$(acl_get "$R_PORT" "$R_PROTO")" ]]; then
+    acl_set "$R_PORT" "$R_PROTO" "$(acl_get "$R_PORT" "$R_PROTO" | xargs -n1 | grep -vxF "$R_SRC" | xargs)"
+  fi
+}
+menu_firewall() {
+  command -v ufw >/dev/null || { preflight || { pause; return; }; }
+  local c t out
+  while true; do
+    title "Firewall rules — who can reach which port"
+    fw_overview; echo
+    echo "    1) Show the raw rules (with owner)     5) Block an IP or network"
+    echo "    2) Rules by component                  6) Unblock an IP or network"
+    echo "    3) Open a port                         7) Delete a rule"
+    echo "    4) Restrict a port to chosen IPs       8) Re-apply rules for installed components"
+    echo "    0) Back"
+    choose c 8
+    case "$c" in
+      1) ufw show added 2>/dev/null | grep '^ufw ' | while IFS= read -r t; do printf '    %-56s owner: %s\n' "$(sed "s/^ufw //; s/ comment 'ms:.*'//" <<<"$t")" "$(rule_owner "$t")"; done; pause ;;
+      2) for t in ssh web jitsi owncloud openvpn wireguard custom block; do printf '  %s%s%s\n' "$C_BOLD" "$(owner_label "$t")$( [[ $t == web ]] && echo ' (80/443)')" "$C_0"; out="$(ufw_specs "$t")"; if [[ -n "$out" ]]; then printf '%s\n' "$out" | sed "s/^ufw /     /; s/ comment 'ms:.*'//"; else echo "     (none)"; fi; done; pause ;;
+      3) fw_open_port; pause ;;
+      4) fw_restrict_port ;;
+      5) fw_block; pause ;;
+      6) fw_unblock; pause ;;
+      7) fw_delete_rule; pause ;;
+      8) fw_reapply; pause ;;
+      0) return ;;
+    esac
+  done
+}
+
 fw_reapply() {
   local p
   command -v ufw >/dev/null || return 0
@@ -2686,7 +2920,7 @@ erase_all() {
   command -v fail2ban-client >/dev/null && { f2b_reload || true; }   # the sshd jail stays: SSH stays protected
   if command -v ufw >/dev/null; then
     docker_ufw_fix_remove
-    for s in web jitsi owncloud openvpn wireguard custom; do ufw_close "$s" >/dev/null; done
+    for s in web jitsi owncloud openvpn wireguard custom block; do ufw_close "$s" >/dev/null; done
     ufw status | grep -qE "^$sp/tcp .*ALLOW" || ufw allow proto tcp to any port "$sp" comment "ms:ssh" >>"$MS_LOG" 2>&1
     ok "Firewall stays on; SSH $sp/tcp allowed."
   fi
