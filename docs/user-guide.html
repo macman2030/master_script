@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Master script guide</title>
-<meta name="claude:search" content="The user guide for a single bash script that sets up and manages Jitsi Meet, ownCloud, OpenVPN and WireGuard on Ubuntu Server, with firewall and fail2ban hardening. It shows the gated install stages, the full menu tree, keyboard navigation, ports per component, a logs menu, isolated uninstall, erase-everything, test results and what to prepare before running. Looks like a technical runbook with a terminal mock-up and a stage pipeline.">
+<meta name="claude:search" content="The user guide for a single bash script that installs and manages Jitsi Meet, ownCloud, OpenVPN and WireGuard on Ubuntu Server with numbered menus, firewall rule ownership, fail2ban, encrypted backups, self-healing and privacy defaults. It shows the full menu tree, the guided install steps, uninstall and erase. Looks like a technical runbook with a terminal mock-up.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;600&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
 <style>
@@ -71,114 +71,103 @@ footer{font-size:14px;color:var(--mute)}
 
 <header class="band hero">
  <div class="in">
-  <h1>Master script: one guided, gated setup for your Ubuntu server</h1>
-  <p>A single file, <code>master_script.sh</code>, installs and manages Jitsi Meet, ownCloud 10, OpenVPN and WireGuard, all behind one Nginx proxy with Let's Encrypt and hardened with UFW and fail2ban. Each stage must pass its check before the next one unlocks, and every run starts with a status dashboard.</p>
-  <p class="note">master_script.sh v1.1.0. Target: Ubuntu Server 24.04 and 26.04.</p>
+  <h1>Master script: a private communication server, guided by numbers</h1>
+  <p>One file, <code>master_script.sh</code>, turns a fresh Ubuntu Server 24.04 or 26.04 into video meetings (Jitsi), file sharing (ownCloud) and two VPNs (OpenVPN, WireGuard). It's secured with a firewall and fail2ban, backed up with encryption only you can open, and run from simple numbered menus where Enter always means Back.</p>
+  <p class="note">master_script.sh v3.0.0 · Ubuntu Server 24.04 / 26.04</p>
   <ol class="pipe">
-   <li><b>0 · Pre-flight</b><span>system checks</span></li>
-   <li><b>1 · Base</b><span>Docker engine</span></li>
-   <li><b>2 · Hardening</b><span>UFW · fail2ban · SSH</span></li>
-   <li><b>3 · Proxy</b><span>Nginx + certbot</span></li>
-   <li><b>4 · Domains</b><span>DNS + certificates</span></li>
-   <li><b>5 · Jitsi</b><span>meetings</span></li>
-   <li><b>6 · ownCloud</b><span>files</span></li>
-   <li><b>7 · OpenVPN</b><span>VPN</span></li>
-   <li><b>8 · WireGuard</b><span>VPN + web UI</span></li>
+   <li><b>Jitsi Meet</b><span>meetings · own certificate</span></li>
+   <li><b>ownCloud</b><span>files · own certificate</span></li>
+   <li><b>OpenVPN</b><span>no domain needed</span></li>
+   <li><b>WireGuard</b><span>no domain · QR codes</span></li>
+   <li><b>Firewall &amp; SSH</b><span>offered first · optional</span></li>
+   <li><b>Backups</b><span>encrypted · daily</span></li>
   </ol>
  </div>
 </header>
 
 <nav class="nav" aria-label="Sections">
- <a href="#prepare">Before you run</a>
+ <a href="#start">Start</a>
  <a href="#navigate">Navigation</a>
  <a href="#tree">Menu tree</a>
- <a href="#stages">Stages &amp; gates</a>
- <a href="#manage">Management</a>
- <a href="#ports">Ports</a>
- <a href="#uninstall">Uninstall</a>
- <a href="#erase">Erase all</a>
- <a href="#safety">Safety rules</a>
- <a href="#logs">Logs</a>
+ <a href="#install">Installing</a>
+ <a href="#components">Components</a>
+ <a href="#firewall">Firewall</a>
+ <a href="#fail2ban">fail2ban</a>
+ <a href="#privacy">Privacy</a>
+ <a href="#backups">Backups</a>
+ <a href="#tools">Tools</a>
+ <a href="#resilience">Resilience</a>
+ <a href="#remove">Uninstall &amp; erase</a>
  <a href="#files">Files</a>
- <a href="#tests">Test results</a>
- <a href="#decisions">Decisions</a>
+ <a href="#tests">Tests</a>
 </nav>
 
-<section class="band" id="prepare">
- <div class="in">
-  <h2>Prepare these before the first run</h2>
-  <p>The script asks for each of these and checks them. Having them ready means no stage stops halfway.</p>
-  <ul class="check">
-   <li>A fresh Ubuntu Server 24.04 or 26.04 with a public IPv4 address</li>
-   <li>At least 4 GB RAM and 2 vCPU for Jitsi + ownCloud together (8 GB is better); 40 GB+ disk</li>
-   <li>Root or sudo access over SSH</li>
-   <li>An SSH key already working, if you want password login turned off</li>
-   <li>A domain whose DNS you control</li>
-   <li>A DNS A record for each service, pointing to the server IP, for example <code>meet.</code>, <code>cloud.</code>, <code>vpn.</code></li>
-   <li>An e-mail address for Let's Encrypt expiry notices</li>
-   <li>Your provider's cloud firewall open for 80, 443, SSH, UDP 10000, 1194, 51820 (if it has one)</li>
-   <li>A server snapshot or backup taken before you start</li>
-  </ul>
-  <h3>Get and start the script</h3>
-  <div class="cb"><button class="copy" data-t="sudo bash master_script.sh">Copy</button><pre># copy master_script.sh to the server first, e.g.  scp master_script.sh root@your-server:
-sudo bash master_script.sh            # interactive menu
-sudo bash master_script.sh --status   # dashboard only</pre></div>
+<section class="band" id="start">
+ <div class="in grid2">
+  <div>
+   <h2>Start in three commands</h2>
+   <p>Copy <code>master_script.sh</code> to the server, then run it as root. The first run offers to secure the server and set up encrypted backups. Both are optional and both are available later.</p>
+   <div class="cb"><button class="copy" data-t="sudo bash master_script.sh">Copy</button><pre>scp master_script.sh root@your-server:     # from your computer
+sudo bash master_script.sh                  # guided menu
+sudo bash master_script.sh --status         # status only</pre></div>
+   <h3>Optional: unattended install</h3>
+   <div class="cb"><button class="copy" data-t="sudo bash master_script.sh --config answers.conf">Copy</button><pre>sudo bash master_script.sh --config answers.conf</pre></div>
+  </div>
+  <div>
+   <h2>Prepare before you run</h2>
+   <ul class="check">
+    <li>Fresh Ubuntu Server 24.04 or 26.04, public IPv4, root or sudo</li>
+    <li>10 GB+ free disk; 4 GB+ RAM for Jitsi + ownCloud together (8 GB better)</li>
+    <li>For Jitsi / ownCloud only: a DNS A record for its subdomain, e.g. <code>meet.</code> or <code>cloud.</code></li>
+    <li>VPNs need no domain at all</li>
+    <li>Your provider's cloud firewall open for the ports in the firewall table, plus SSH</li>
+    <li>An SSH key, if you want password login turned off</li>
+    <li>A server snapshot before the first run</li>
+   </ul>
+  </div>
  </div>
 </section>
 
 <section class="band alt" id="navigate">
  <div class="in grid2">
   <div>
-   <h2>Navigate with numbers, back with 0</h2>
-   <p>It's a plain numbered text menu that works in any SSH client.</p>
+   <h2>Numbers only. Enter means 0, and 0 means Back.</h2>
    <table class="keys">
-    <thead><tr><th>Key</th><th>What it does</th></tr></thead>
+    <thead><tr><th>You type</th><th>What happens</th></tr></thead>
     <tbody>
-     <tr><td><kbd>1</kbd>–<kbd>9</kbd></td><td>Open that option</td></tr>
-     <tr><td><kbd>0</kbd> / <kbd>b</kbd></td><td>Back one level</td></tr>
-     <tr><td><kbd>r</kbd></td><td>Refresh the status dashboard</td></tr>
-     <tr><td><kbd>l</kbd></td><td>Open the Logs menu (every component)</td></tr>
-     <tr><td><kbd>q</kbd></td><td>Quit from the main menu (sub-menus: <kbd>0</kbd> or <kbd>q</kbd> go back)</td></tr>
-     <tr><td><kbd>Enter</kbd></td><td>Accept the default shown in <code>[brackets]</code></td></tr>
-     <tr><td><kbd>y</kbd></td><td>Confirm a change. Risky changes default to No</td></tr>
+     <tr><td><kbd>1</kbd>…<kbd>12</kbd></td><td>Open that option</td></tr>
+     <tr><td><kbd>Enter</kbd> or <kbd>0</kbd></td><td>Back. In the main menu: Exit. Inside an install: skip that optional step</td></tr>
+     <tr><td>a wrong number</td><td>"Type a number from 0 to N", then it asks again</td></tr>
+     <tr><td><kbd>Enter</kbd> on a typed input</td><td>Accept the suggestion in <code>[brackets]</code></td></tr>
+     <tr><td><kbd>0</kbd> on a typed input</td><td>Go back</td></tr>
+     <tr><td>a name, then <kbd>Enter</kbd></td><td>Confirm a deletion (anything else cancels)</td></tr>
     </tbody>
    </table>
+   <p style="margin-top:16px">Recommended choices are marked <b>★</b>, but nothing is forced. Every component menu ends the same way: <b>8 Logs · 9 Uninstall · 0 Back</b>.</p>
    <div class="legend">
-    <span><i class="dot" style="background:var(--ok)"></i>✅ installed and healthy</span>
-    <span><i class="dot" style="background:var(--warn)"></i>⚠ degraded or expiring</span>
+    <span><i class="dot" style="background:var(--ok)"></i>✅ working</span>
+    <span><i class="dot" style="background:var(--warn)"></i>⚠ needs attention / degraded / certificate expiring</span>
     <span><i class="dot" style="background:var(--bad)"></i>❌ not installed</span>
-    <span><i class="dot" style="background:var(--mute)"></i>🔒 locked: an earlier stage is missing</span>
-    <span><i class="dot" style="background:var(--mute)"></i>⏭ skipped</span>
+    <span><i class="dot" style="background:var(--mute)"></i>➖ shared part, added when needed</span>
    </div>
   </div>
   <pre class="term" aria-label="Example main screen"><span class="c">╔══════════════════════════════════════════════════╗
-║  MASTER SCRIPT v1.0.0 | Ubuntu 24.04 | vps1      ║
+║  MASTER SCRIPT v3.0.0 | Ubuntu 24.04 | server    ║
 ╚══════════════════════════════════════════════════╝</span>
- <span class="b">STATUS</span>
-  <span class="g">✅ Pre-flight checks     </span> passed · IP 203.0.113.10
-  <span class="g">✅ Base system + Docker  </span> Docker version 29.x
-  <span class="g">✅ Hardening            </span> ufw on · fail2ban 4 jails
-  <span class="g">✅ Nginx + certbot proxy </span> nginx 1.24.0 · 80/443 open
-  <span class="y">⚠  Domains & certificates</span> 2 cert(s), nearest expiry 9 days
-  <span class="g">✅ Jitsi Meet            </span> meet.example.com · 4 containers
-  <span class="r">❌ ownCloud 10           </span> not installed
-  <span class="r">❌ OpenVPN               </span> not installed
-  <span class="r">❌ WireGuard (wg-easy)   </span> not installed
-
- <span class="b">MAIN MENU</span>
-   1) Install / continue setup <span class="d">(next: ownCloud 10)</span>
-   2) Jitsi Meet        – users &amp; service
-   3) ownCloud          – users, apps, backup
-   4) OpenVPN           – clients
-   5) WireGuard         – web UI &amp; peers
-   6) Firewall (UFW)    – rules
-   7) fail2ban          – jails &amp; bans
-   8) Certificates      – list &amp; renew
-   9) Uninstall one component
-   <span class="r">x) ERASE EVERYTHING</span>
-   l) Logs (all components)
-   h) Hardening / SSH   r) Refresh   q) Quit
-  Choose [1-9/x/h/r/l/q]: <span class="g">▌</span></pre>
+   1) Jitsi Meet      <span class="g">✅</span> meet.example.com · 4 containers
+   2) ownCloud        <span class="y">⚠ </span> cloud.example.com · cert 9 days
+   3) OpenVPN         <span class="r">❌</span> not installed
+   4) WireGuard       <span class="g">✅</span> 51820/udp · 3 client(s)
+   5) Firewall &amp; SSH  <span class="g">✅</span> ufw on · fail2ban 5 jails
+   6) fail2ban        <span class="g">✅</span> 5 jail(s)
+   7) Certificates
+   8) Logs
+   9) Backups &amp; restore  encrypted · daily 03:30
+  10) Tools
+  11) <span class="r">ERASE EVERYTHING</span>
+   0) Exit
+  <span class="d">Shared parts: Docker ✅ · Web proxy ✅</span>
+  Choose [0]: <span class="g">▌</span></pre>
  </div>
  <p class="in" style="font-size:14px;color:var(--mute);margin-top:12px">Example screen with sample values.</p>
 </section>
@@ -187,321 +176,286 @@ sudo bash master_script.sh --status   # dashboard only</pre></div>
  <div class="in">
   <h2>The full menu tree</h2>
   <div class="cb"><button class="copy" data-from="treetext">Copy</button>
-<pre id="treetext">master_script.sh
+<pre id="treetext">master_script.sh  (sudo bash master_script.sh · optional --config answers.conf)
 │
-├── [AUTO] Status dashboard (every start, r = refresh)
+├── [START, every run]
+│     root check · runs inside tmux (survives SSH drops; Ctrl+B D to leave it running)
+│     already running? → 1) Open it ★  2) Watch its log  0) Exit   (lock never stale)
+│     interrupted apt? → repaired automatically
+│     interrupted install? → 1) Resume ★  2) Roll back  0) Decide later
 │
-└── MAIN MENU
-    ├── 1) Install / continue setup ─ resumes at the next unfinished stage
-    │     ├── Stage 0  Pre-flight ............ gate: all checks pass
-    │     ├── Stage 1  Base system + Docker .. gate: docker hello-world OK
-    │     ├── Stage 2  Hardening ............. gate: UFW on, SSH allowed + listening, fail2ban sshd jail up
-    │     │     ├── UFW defaults (deny in / allow out / deny routed), SSH allowed first
-    │     │     ├── Docker/UFW leak fix
-    │     │     ├── fail2ban (sshd, recidive; nginx jails added in stage 3) + whitelist your IP
-    │     │     ├── SSH hardening (port? key check → no passwords, root key-only)
-    │     │     └── unattended-upgrades (+ optional auto-reboot time)
-    │     ├── Stage 3  Nginx + certbot ....... gate: nginx -t OK, 80/443 listening, UFW rules
-    │     ├── Stage 4  Domains &amp; certs ....... gate: DNS → this IP, cert issued
-    │     ├── Stage 5  Jitsi Meet ............ gate: 4 containers, HTTPS 200, UFW rule
-    │     ├── Stage 6  ownCloud 10 ........... gate: occ installed, /status.php 200
-    │     ├── Stage 7  OpenVPN (angristan) ... gate: service active, port listening, UFW rule
-    │     └── Stage 8  WireGuard (wg-easy) ... gate: container running, UI answers, UFW rule
-    │           core stages: [I]nstall · [B]ack   app stages: [I]nstall · [S]kip · [B]ack
-    │           on failure:  [R]etry · [L]og · [B]ack
-    │
-    ├── 2) Jitsi Meet
-    │     1 Add user · 2 Delete user · 3 Change password · 4 List users
-    │     5 Guests on/off · 6 Restart/stop/start · 7 Status &amp; logs
-    │     8 Upgrade to latest stable · 0 Back
-    │
-    ├── 3) ownCloud
-    │     1 Add user · 2 Delete user · 3 Reset password · 4 List users
-    │     5 Reset admin password · 6 Apps list/enable/disable/install (Market)
-    │     7 Maintenance on/off · 8 Run occ command · 9 Backup DB + config
-    │     10 Restart/status/logs · 0 Back
-    │
-    ├── 4) OpenVPN
-    │     1 Add client (.ovpn) · 2 Revoke client · 3 List clients
-    │     4 Renew client certificate · 5 Status/restart · 0 Back
-    │
-    ├── 5) WireGuard (wg-easy)
-    │     1 Show UI URL · 2 Reset UI password · 3 List peers
-    │     4 Restart/status/logs · 0 Back
-    │
-    ├── 6) Firewall (UFW)
-    │     1 Show rules · 2 Rules by component (tag ms:&lt;name&gt;)
-    │     3 Add rule · 4 Delete rule · 5 Allow SSH only from my IP
-    │     6 Re-apply rules for installed components · 0 Back
-    │
-    ├── 7) fail2ban
-    │     1 Jail overview · 2 Banned IPs · 3 Unban IP · 4 Ban IP
-    │     5 Whitelist IP · 6 bantime/findtime/maxretry
-    │     7 Enable/disable jail · 0 Back
-    │
-    ├── 8) Certificates
-    │     1 Full details · 2 Renew now · 3 Renewal dry-run
-    │     4 Add certificate for a new subdomain · 0 Back
-    │
-    ├── 9) Uninstall one component (others untouched, re-checked after)
-    ├── x) ERASE EVERYTHING (type phrase + 10 s countdown)
-    ├── h) Hardening / SSH
-    │     1 Re-run SSH hardening · 2 Re-apply Docker/UFW fix
-    │     3 Automatic security updates · 4 Run Hardening stage again · 0 Back
-    ├── l) Logs
-    │     1 master_script · 2 Jitsi · 3 ownCloud (+ owncloud.log) · 4 WireGuard
-    │     5 OpenVPN (+ connected clients) · 6 Nginx per site · 7 fail2ban
-    │     8 UFW + Docker blocks · 9 SSH · 10 Certificates · 11 Security updates
-    │     s Search all logs for a word or IP · 0 Back
-    │       each log: v view last N lines · f follow live (Ctrl+C returns to menu)
-    ├── r) Refresh status
-    └── q) Quit</pre></div>
+├── [FIRST RUN] Secure this server now? 1) Yes ★ 2) No · Encrypted daily backups? 1) Yes ★ 2) No
+│
+└── MAIN MENU (live status on every line · Enter = 0)
+    ├── 1) Jitsi Meet
+    │     not installed: 1) Install  0) Back
+    │       Step 1/5 Checks · 2/5 Shared parts (Docker + web proxy, automatic)
+    │       Step 3/5 Domain [meet.&lt;domain&gt;] → DNS check (1 Check again ★ 2 Continue 0 Back)
+    │                → its certificate · e-mail asked once [test@test.com]
+    │       Step 4/5 media port [10000] · host user [admin] · password · guests 1) Yes ★
+    │       Step 5/5 install pinned release · privacy settings · 10000/udp · ✔ check
+    │     installed: 1 Add user · 2 Delete user · 3 Change password · 4 List users
+    │                5 Guests on/off · 6 Restart/Stop/Start/Status · 7 Upgrade
+    │                8 Logs · 9 Uninstall · 0 Back
+    ├── 2) ownCloud
+    │     not installed: 1) Install  0) Back
+    │       Steps 1–3 as Jitsi (domain [cloud.&lt;domain&gt;])
+    │       Step 4/5 admin [admin] · password · max upload [10G] · 2FA (TOTP) 1) Yes ★
+    │       Step 5/5 pinned image · MariaDB + Redis private · no phone-home · fail2ban jail
+    │     installed: 1 Add user · 2 Delete user · 3 Reset password · 4 List users
+    │                5 Reset admin password · 6 Apps &amp; Marketplace · 7 Upgrade · 8 Logs
+    │                9 Uninstall · 10 Maintenance on/off · 11 occ command
+    │                12 Restart/Stop/Start/Status · 0 Back
+    ├── 3) OpenVPN   (no domain · no Docker · no web proxy)
+    │     not installed: 1) Install  0) Back
+    │       Step 1/3 Checks · Step 2/3 protocol 1) UDP ★ 2) TCP · port [1194]
+    │         client DNS 1) Cloudflare ★ 2) Quad9 3) Google 4) AdGuard · address [public IP]
+    │         first client [client1] · password-protect 2) No ★
+    │       Step 3/3 pinned installer · 1194/udp · first .ovpn · ✔ check
+    │     installed: 1 Add client · 2 List · 3 Revoke · 4 Renew · 5 Restart/Status
+    │                8 Logs · 9 Uninstall · 0 Back
+    ├── 4) WireGuard (no domain · no Docker · no web proxy)
+    │     old wg-easy found: 1) Remove old wg-easy ★  0) Back
+    │     not installed: 1) Install  0) Back
+    │       Step 1/3 Checks · Step 2/3 port [51820] · client DNS · address · first client
+    │       Step 3/3 pinned installer · 51820/udp · QR code + .conf · ✔ check
+    │     installed: 1 Add client (QR) · 2 List · 3 Revoke · 4 Show QR · 5 Server status
+    │                6 Restart/Stop/Start · 8 Logs · 9 Uninstall · 0 Back
+    ├── 5) Firewall &amp; SSH (optional, never blocks components)
+    │     1 Secure the server (UFW on, SSH first · Docker/UFW fix ★ · fail2ban
+    │       · SSH hardening ★ · automatic updates ★)
+    │     2 Firewall rules: show with owner · by component · add custom · delete
+    │       (SSH-lockout protected) · SSH only from my IP · re-apply
+    │     3 SSH settings (port, key-only) · 4 Automatic security updates · 0 Back
+    ├── 6) fail2ban (installs itself if missing)
+    │     1 Status · 2 Banned IPs · 3 Unban · 4 Ban · 5 Whitelist · 6 Remove from whitelist
+    │     7 Ban settings · 8 Enable/disable a jail · 9 fail2ban log · 0 Back
+    ├── 7) Certificates: 1 Details · 2 Renew now · 3 Renewal test · 4 New subdomain · 0 Back
+    ├── 8) Logs (3 days, no visitor logs): 1 script · 2 Jitsi · 3 ownCloud · 4 OpenVPN
+    │     5 WireGuard · 6 Nginx errors · 7 fail2ban · 8 UFW + Docker blocks · 9 SSH
+    │     10 Certificates · 11 Updates · 12 Search all logs · 0 Back
+    │       each: 1) View last lines ★  2) Follow live (Ctrl+C returns)  0) Back
+    ├── 9) Backups &amp; restore: 1 Set up encryption · 2 Back up now · 3 Daily on/off
+    │     4 List · 5 Restore a component · 6 Settings (keep N, ownCloud files) · 0 Back
+    ├── 10) Tools: 1 Server report · 2 Disk &amp; Docker cleanup · 3 Self-healing on/off
+    │     4 Upgrade check · 5 Export answers file · 6 Wipe traces · 7 Alerts · 0 Back
+    ├── 11) ERASE EVERYTHING (type phrase + 10 s countdown · SSH kept open)
+    └── 0) Exit (closes the tmux session too)</pre></div>
  </div>
 </section>
 
-<section class="band alt" id="stages">
+<section class="band alt" id="install">
  <div class="in">
-  <h2>No stage starts until the one before it passes</h2>
-  <p>After each stage you see <b style="color:var(--ok)">✔ GATE PASSED</b>, or <b style="color:var(--bad)">✖ GATE FAILED</b> with the reason and three choices: retry, view log, back. Option 1 always resumes at the next unfinished stage, so you can stop and return later. App stages (5–8) can be skipped; skipping one doesn't block the others. OpenVPN only needs Hardening, so it works even without any domain.</p>
+  <h2>Pick a component and it installs everything it needs, including its own certificate</h2>
+  <p>Nothing is locked: install components in any order. If one component's domain isn't ready yet, only that component waits. Each install ends with a real check of the component, so nothing is left half-working.</p>
   <ol class="steps">
-   <li><span class="n">0</span><div><b>Pre-flight</b> — OS version, RAM/CPU/disk, internet (Docker, GitHub, Let's Encrypt), public IP (you confirm it), NTP time sync, ports 80/443 free. Installs curl, dig, openssl, jq, git.<span class="gate">Gate: <b>every check passes</b>. Low RAM is a warning you must accept.</span></div></li>
-   <li><span class="n">1</span><div><b>Base system + Docker</b> — apt full-upgrade, Docker Engine and the Compose plugin from Docker's repository (falls back to the noble repo on 26.04 if needed), container log rotation.<span class="gate">Gate: <b>docker run hello-world</b> succeeds.</span></div></li>
-   <li><span class="n">2</span><div><b>Hardening</b> — UFW with SSH allowed before enabling; Docker/UFW leak fix; fail2ban; SSH hardening only after a key login is confirmed in a second window; automatic security updates.<span class="gate">Gate: <b>UFW active, SSH allowed and listening, fail2ban sshd jail running</b>.</span></div></li>
-   <li><span class="n">3</span><div><b>Nginx + certbot</b> — host Nginx as the single front door, HSTS, TLS 1.2/1.3 only, server version hidden, unknown hostnames dropped, certbot renewal timer.<span class="gate">Gate: <b>nginx -t</b> OK and 80/443 listening.</span></div></li>
-   <li><span class="n">4</span><div><b>Domains &amp; certificates</b> — asks your main domain, e-mail and each subdomain (each optional), checks the DNS A record equals this server's IP, then issues a certificate for each.<span class="gate">Gate: <b>DNS matches and certificate issued</b> for every chosen name.</span></div></li>
-   <li><span class="n">5</span><div><b>Jitsi Meet</b> — latest stable docker-jitsi-meet release from GitHub, hosts log in (Secure Domain), guests join with the link, lobby on, behind Nginx; asks for the first host user.<span class="gate">Gate: <b>4 containers running</b>, HTTPS 200, UDP rule present.</span></div></li>
-   <li><span class="n">6</span><div><b>ownCloud 10</b> — official owncloud/server image with MariaDB and Redis (neither published), Marketplace enabled, optional TOTP two-factor, brute-force protection, upload size limit; asks for the admin user.<span class="gate">Gate: <b>occ status</b> installed and <b>/status.php</b> 200.</span></div></li>
-   <li><span class="n">7</span><div><b>OpenVPN</b> — angristan/openvpn-install (ECDSA, tls-crypt-v2); asks protocol, port (default UDP 1194), DNS, endpoint and the first client name.<span class="gate">Gate: <b>openvpn-server@server active</b>, port listening, UFW rule present.</span></div></li>
-   <li><span class="n">8</span><div><b>WireGuard</b> — wg-easy in Docker, web UI at your vpn subdomain through Nginx with HTTPS and a password. Initial password removed from disk after setup.<span class="gate">Gate: <b>container running</b>, UI answers, UDP 51820 rule present.</span></div></li>
+   <li><span class="n">1</span><div><b>Checks</b> (once per run): Ubuntu version, disk, RAM warning, package lists, basic tools. The public IP is read from the server itself, with no outside service involved, and you confirm it once. Behind NAT, you type it in.</div></li>
+   <li><span class="n">2</span><div><b>Shared parts, automatic:</b> Docker and the Nginx web proxy, installed silently when missing. The web proxy registers 80/443. OpenVPN and WireGuard skip this step.</div></li>
+   <li><span class="n">3</span><div><b>Domain &amp; certificate</b> (Jitsi, ownCloud): the FQDN with a suggestion, then a DNS check. If DNS isn't ready: <b>1) Check again ★ · 2) Continue anyway · 0) Back</b>. Then it issues <b>its own</b> Let's Encrypt certificate. The e-mail is asked once, with <code>test@test.com</code> suggested.</div></li>
+   <li><span class="n">4</span><div><b>Settings:</b> only real inputs are typed (ports, users, passwords, client names). Everything else is a numbered choice with ★ on the recommended option. A generated password is shown once and never stored.</div></li>
+   <li><span class="n">5</span><div><b>Install &amp; check:</b> pinned, tested version · firewall rules · privacy settings.<span class="gate">Gate: <b>✔ GATE PASSED</b>, or ✖ with the reason → <b>1) Retry ★ · 2) View log · 3) Keep and go back · 0) Roll back</b> (removes only what this install added).</span></div></li>
   </ol>
  </div>
 </section>
 
-<section class="band" id="manage">
+<section class="band" id="components">
  <div class="in">
-  <h2>Everything after install is managed from the menu</h2>
+  <h2>Four components, each with its own menu</h2>
   <div class="cards">
-   <div class="card"><h3>Jitsi users</h3><ul><li>Add, delete, change password, list</li><li>Allow or block guests</li><li>Restart, logs, upgrade to latest stable (config kept, backup made)</li></ul></div>
-   <div class="card"><h3>ownCloud</h3><ul><li>Users: add, delete, reset password, list</li><li>Apps on/off, install from Marketplace</li><li>Maintenance mode, occ shell, backup to /root/ms-backups</li></ul></div>
-   <div class="card"><h3>OpenVPN clients</h3><ul><li>Add client (optional password)</li><li>Revoke, renew, list clients</li><li>Service status and restart</li></ul></div>
-   <div class="card"><h3>WireGuard</h3><ul><li>Peers are managed in the wg-easy web UI</li><li>Reset UI password, list peers</li><li>Restart, status, logs</li></ul></div>
-   <div class="card"><h3>Firewall (UFW)</h3><ul><li>Show rules, grouped by component</li><li>Add or delete a rule (the last SSH rule can't be deleted)</li><li>Limit SSH to your IP</li></ul></div>
-   <div class="card"><h3>fail2ban</h3><ul><li>Jail overview and banned IPs</li><li>Ban, unban, whitelist an IP</li><li>Tune bantime, findtime, maxretry; enable/disable jails</li></ul></div>
+   <div class="card"><h3>Jitsi Meet</h3><ul><li>Hosts log in; guests join with the link (switchable)</li><li>Lobby and pre-join page on</li><li>No Gravatar or external requests, no public STUN, no peer-to-peer</li><li>Users: add, delete, change password, list</li><li>Upgrade to newer releases with a backup first</li></ul></div>
+   <div class="card"><h3>ownCloud 10</h3><ul><li>MariaDB + Redis, never published on the host</li><li>Marketplace on; two-factor login (TOTP) ★</li><li>Brute-force protection plus a fail2ban jail for failed logins</li><li>Users, apps, maintenance mode, occ shell</li><li>Update checker off (no phone-home)</li></ul></div>
+   <div class="card"><h3>OpenVPN</h3><ul><li>angristan/openvpn-install, pinned commit</li><li>No domain, no Docker, no web proxy</li><li>Clients: add (.ovpn, optional password), list, revoke, renew</li><li>Profiles in <code>/root/ovpn-clients/</code></li></ul></div>
+   <div class="card"><h3>WireGuard</h3><ul><li>angristan/wireguard-install, pinned commit</li><li>No domain, no web UI, no Docker</li><li>Clients: add with a <b>QR code</b> on screen, list, revoke, show QR again</li><li>Configs in <code>/root/wg-clients/</code></li><li>Replaces the old wg-easy (one-step removal)</li></ul></div>
   </div>
  </div>
 </section>
 
-<section class="band alt" id="ports">
+<section class="band alt" id="firewall">
  <div class="in">
-  <h2>Ports open with a component and close when it's removed</h2>
-  <p>Every UFW rule is tagged with a comment such as <code>ms:jitsi</code>. That lets the script remove exactly the rules it added for a component, and nothing else.</p>
+  <h2>Every firewall rule has an owner, and shared ports are never removed by mistake</h2>
+  <p>Components add their rules when they install. When one is uninstalled, its rules are removed <b>only if no other installed component still uses the same port</b>. The firewall itself is switched on only by <b>Firewall &amp; SSH › Secure the server</b>, with SSH allowed first. Until then, rules are saved and wait.</p>
   <div class="scroll">
   <table class="stack">
-   <thead><tr><th>Component</th><th>Ports</th><th>Tag</th><th>Notes</th></tr></thead>
+   <thead><tr><th>Rule</th><th>Owner</th><th>Removed on uninstall only when…</th></tr></thead>
    <tbody>
-    <tr><td>SSH</td><td>22/tcp or your custom port</td><td>ms:ssh</td><td>Never removed while SSH is your only access</td></tr>
-    <tr><td>Nginx (all websites)</td><td>80/tcp, 443/tcp</td><td>ms:web</td><td>Shared by Jitsi, ownCloud and the WireGuard UI</td></tr>
-    <tr><td>Jitsi</td><td>10000/udp or chosen</td><td>ms:jitsi</td><td>Media traffic (JVB); web only on 127.0.0.1:8000</td></tr>
-    <tr><td>ownCloud</td><td>none extra</td><td>—</td><td>Served on 443 through Nginx; web only on 127.0.0.1:8080</td></tr>
-    <tr><td>OpenVPN</td><td>1194/udp or chosen</td><td>ms:openvpn</td><td>Clients use 10.8.0.0/24</td></tr>
-    <tr><td>WireGuard</td><td>51820/udp or chosen</td><td>ms:wireguard</td><td>Clients use 10.252.1.0/24; UI only on 127.0.0.1:51821</td></tr>
+    <tr><td>SSH port/tcp</td><td>Firewall &amp; SSH</td><td>never (it would lock you out); the last SSH rule can't be deleted</td></tr>
+    <tr><td>80/tcp, 443/tcp</td><td>web proxy</td><td>no web component (Jitsi or ownCloud) is left</td></tr>
+    <tr><td>10000/udp (+ Docker route rule)</td><td>Jitsi</td><td>no other component claims it</td></tr>
+    <tr><td>1194/udp (or chosen)</td><td>OpenVPN</td><td>no other component claims it</td></tr>
+    <tr><td>51820/udp (or chosen)</td><td>WireGuard</td><td>no other component claims it</td></tr>
+    <tr><td>your own rules</td><td>custom</td><td>never automatically</td></tr>
    </tbody>
   </table>
   </div>
-  <p>Before opening a port the script checks it isn't already used by another process or component, and asks for another port if it is. With the Docker/UFW leak fix on, container ports also get a matching <code>ufw route allow</code> rule with the same tag.</p>
+  <pre style="margin-top:20px">Uninstall Jitsi
+  Firewall rules:
+    10000/udp → will be removed
+    80/443    → KEPT, still used by another web component
+  Its data:  1) Keep the data ★   2) Delete the data   0) Back (cancel)
+  Type jitsi to confirm (anything else cancels):</pre>
  </div>
 </section>
 
-<section class="band" id="uninstall">
+<section class="band" id="fail2ban">
  <div class="in grid2">
   <div>
-   <h2>Uninstall one component without touching the others</h2>
-   <p>Each component owns its own pieces, so removing one can't reach another:</p>
-   <div class="scroll">
-   <table class="stack">
-    <thead><tr><th>Piece</th><th>Owned per component</th></tr></thead>
+   <h2>fail2ban has its own menu</h2>
+   <p>It installs itself the first time you open it, or with Secure the server.</p>
+   <ul>
+    <li><b>Jails:</b> sshd · recidive (repeat offenders, 1 week) · nginx-http-auth · nginx-botsearch · owncloud (failed logins, only when ownCloud is installed)</li>
+    <li><b>Actions:</b> status, banned IPs, unban, ban, whitelist and remove from whitelist, ban time / find time / retries, switch a jail on or off, its log</li>
+    <li>Bans go through UFW; ban history is kept 3 days</li>
+   </ul>
+  </div>
+  <div>
+   <h2>SSH can't lock you out</h2>
+   <ul>
+    <li>A new SSH port is opened <b>before</b> the old one closes, and the old one closes only after you confirm the new one works.</li>
+    <li>Key-only login is enabled only after you confirm a key login works in a second window.</li>
+    <li>The script's settings take priority over cloud-init's "password login on".</li>
+    <li>A bad SSH config is rejected by <code>sshd -t</code> and reverted.</li>
+   </ul>
+  </div>
+ </div>
+</section>
+
+<section class="band alt" id="privacy">
+ <div class="in">
+  <h2>Privacy by default</h2>
+  <div class="scroll">
+  <table class="stack">
+   <thead><tr><th>Trace</th><th>What the script does</th></tr></thead>
+   <tbody>
+    <tr><td>Your IP sent to "what is my IP" services</td><td>Never: the IP is read from the server's own routing table</td></tr>
+    <tr><td>Passwords in logs</td><td>Never: commands are not logged, only what was done</td></tr>
+    <tr><td>Visitor IPs</td><td>No Nginx access logs; error logs, the script log and the system journal are kept 3 days</td></tr>
+    <tr><td>Jitsi third-party calls</td><td>Off: no Gravatar or external requests, no public STUN, no peer-to-peer</td></tr>
+    <tr><td>ownCloud phone-home</td><td>Update checker off</td></tr>
+    <tr><td>Alerts</td><td>Local only: the dashboard and the SSH login message</td></tr>
+    <tr><td>Generated passwords</td><td>Shown once, never stored</td></tr>
+    <tr><td>Backups</td><td>Encrypted; the server can't open them</td></tr>
+    <tr><td>Leftovers</td><td>Tools › Wipe traces: logs, root's shell history, temp files, old backups</td></tr>
+   </tbody>
+  </table>
+  </div>
+  <p>Let's Encrypt certificates are listed in public Certificate Transparency logs, so a domain used for Jitsi or ownCloud becomes publicly visible. The VPNs need no domain.</p>
+ </div>
+</section>
+
+<section class="band" id="backups">
+ <div class="in grid2">
+  <div>
+   <h2>Encrypted backups only you can open</h2>
+   <ol class="steps">
+    <li><span class="n">1</span><div><b>Set up:</b> a key pair is created. The <b>private key is shown once</b>; save it on your own device. The server keeps only the public key.</div></li>
+    <li><span class="n">2</span><div><b>Daily</b> at a time you choose, keeping 7 per component (adjustable).</div></li>
+    <li><span class="n">3</span><div><b>Restore:</b> paste the private key (held in memory only), pick a backup. The component is stopped, restored, started and checked.</div></li>
+   </ol>
+  </div>
+  <div>
+   <h3 style="margin-top:0">What is backed up</h3>
+   <table>
     <tbody>
-     <tr><td>Folder</td><td><code>/opt/master_script/&lt;name&gt;/</code></td></tr>
-     <tr><td>Docker</td><td>Compose project <code>ms-&lt;name&gt;</code>, own network and volumes</td></tr>
-     <tr><td>Nginx site</td><td><code>sites-available/ms-&lt;name&gt;.conf</code></td></tr>
-     <tr><td>Certificate</td><td>One cert per subdomain</td></tr>
-     <tr><td>UFW</td><td>Rules tagged <code>ms:&lt;name&gt;</code></td></tr>
-     <tr><td>State</td><td>Its own gate and port claims</td></tr>
+     <tr><td>ownCloud</td><td>database, config, settings · user files optional</td></tr>
+     <tr><td>Jitsi</td><td>configuration and user accounts</td></tr>
+     <tr><td>OpenVPN</td><td>server keys and client profiles</td></tr>
+     <tr><td>WireGuard</td><td>server keys and client configs</td></tr>
+     <tr><td>Settings</td><td>script settings and certificates</td></tr>
     </tbody>
    </table>
-   </div>
-  </div>
-  <div>
-   <h3 style="margin-top:0">Uninstall flow (menu 9)</h3>
-   <ol class="steps">
-    <li><span class="n">1</span><div>Choose the component; see what will be removed.</div></li>
-    <li><span class="n">2</span><div>Choose whether to delete its data (volumes, config, VPN profiles).</div></li>
-    <li><span class="n">3</span><div>Type its name to confirm.</div></li>
-    <li><span class="n">4</span><div>Removed: containers or service, Nginx site (reload only if <code>nginx -t</code> passes), its UFW rules, its gate. You're asked whether to delete its certificate too.</div></li>
-    <li><span class="n">5</span><div>Every other installed component is re-checked and shown, proving nothing else broke.</div></li>
-   </ol>
-   <p style="margin-top:16px">Shared parts (Docker, Nginx, certbot, UFW, fail2ban) are never removed by a single uninstall. Removing one VPN keeps IP forwarding on while the other VPN is still installed.</p>
+   <p>Files: <code>/var/backups/master_script/*.tar.gz.age</code></p>
   </div>
  </div>
 </section>
 
-<section class="band alt" id="erase">
- <div class="in grid2">
-  <div>
-   <h2>Erase everything takes two confirmations and keeps SSH open</h2>
-   <p>Menu <kbd>x</kbd>. First you see the full list of what will be erased, then:</p>
-   <ol class="steps">
-    <li><span class="n">1</span><div><b>Type <code>ERASE EVERYTHING</code></b> exactly. Anything else cancels.</div></li>
-    <li><span class="n">2</span><div><b>10-second countdown.</b> Ctrl+C or any key cancels.</div></li>
-   </ol>
-   <p style="margin-top:16px"><b style="color:var(--bad)">No backup is made. Erased data can't be recovered.</b></p>
-  </div>
-  <div>
-   <h3 style="margin-top:0">What it erases, in order</h3>
-   <ol>
-    <li>Jitsi, ownCloud and wg-easy containers, volumes, images and data</li>
-    <li>OpenVPN (angristan's own uninstall) and all client profiles</li>
-    <li>All <code>ms-*</code> Nginx sites and certificates, then Nginx and certbot</li>
-    <li>Docker Engine and <code>/var/lib/docker</code></li>
-    <li>fail2ban <code>ms-*</code> settings (the sshd jail stays)</li>
-    <li>The Docker/UFW leak fix and every UFW rule tagged <code>ms:*</code> except <code>ms:ssh</code>; UFW stays on</li>
-    <li>The SSH hardening file; your current SSH port is kept and stays allowed</li>
-    <li><code>/etc/master_script</code> and <code>/opt/master_script</code>; report written to <code>/var/log/master_script.erase.log</code></li>
-   </ol>
-  </div>
- </div>
-</section>
-
-<section class="band" id="safety">
- <div class="in grid2">
-  <div>
-   <h2>Built so it can't lock you out</h2>
-   <ul>
-    <li>SSH is allowed in UFW before UFW is enabled.</li>
-    <li>A new SSH port is opened first; the old one closes only after you confirm the new one works.</li>
-    <li>Password login is turned off only after you confirm a key login works in a second window.</li>
-    <li>A bad SSH config is rejected by <code>sshd -t</code> and reverted.</li>
-    <li>Your current IP can be added to the fail2ban whitelist.</li>
-    <li>Deleting a component or user makes you type its name.</li>
-    <li>Configs are backed up to <code>/etc/master_script/backup/</code> before they're edited.</li>
-   </ul>
-  </div>
-  <div>
-   <h2>Secrets stay off the network</h2>
-   <ul>
-    <li>Databases, Redis and every web UI listen only on 127.0.0.1 or internal Docker networks</li>
-    <li>Database passwords are random; state and .env files are readable by root only</li>
-    <li>Initial ownCloud and wg-easy admin passwords are removed from .env after setup</li>
-    <li>Image pulls retry with back-off if a registry rate-limits</li>
-   </ul>
-  </div>
- </div>
-</section>
-
-<section class="band" id="logs">
+<section class="band alt" id="tools">
  <div class="in">
-  <h2>Every component's logs in one menu</h2>
-  <p>Press <kbd>l</kbd> on the main screen. Pick a component, then <b>v</b> to view the last lines (you choose how many) or <b>f</b> to follow live; Ctrl+C stops following and returns to the menu. <b>s</b> searches every log for a word or IP address, for example to see where a banned IP appeared.</p>
+  <h2>Tools</h2>
+  <div class="cards">
+   <div class="card"><h3>Server report</h3><ul><li>URLs, ports, users, file locations, certificate dates</li><li>On screen only, never saved</li></ul></div>
+   <div class="card"><h3>Disk &amp; Docker cleanup</h3><ul><li>Disk usage and Docker usage</li><li>Remove unused images, stopped containers, package files</li></ul></div>
+   <div class="card"><h3>Self-healing ★</h3><ul><li>Every 5 minutes: restarts a stopped component</li><li>Local alerts for downtime, certificates under 14 days, ban storms</li></ul></div>
+   <div class="card"><h3>Upgrade check</h3><ul><li>Pinned vs. newest upstream</li><li>Upgrade from Jitsi / ownCloud › 7, with a backup first</li></ul></div>
+   <div class="card"><h3>Answers file</h3><ul><li>Export your setup without passwords</li><li><code>--config</code> rebuilds it without questions</li></ul></div>
+   <div class="card"><h3>Wipe traces · Alerts</h3><ul><li>Clear logs, history, temp files, old backups (type WIPE)</li><li>View and clear local alerts</li></ul></div>
+  </div>
+ </div>
+</section>
+
+<section class="band" id="resilience">
+ <div class="in">
+  <h2>Built to survive disconnects, crashes and mistakes</h2>
   <div class="scroll">
   <table class="stack">
-   <thead><tr><th>Menu</th><th>Component</th><th>Where the log lives</th></tr></thead>
+   <thead><tr><th>Situation</th><th>What happens</th></tr></thead>
    <tbody>
-    <tr><td>1</td><td>master_script</td><td><code>/var/log/master_script.log</code> (every step and command output)</td></tr>
-    <tr><td>2</td><td>Jitsi Meet</td><td>Docker container logs (web, prosody, jicofo, jvb)</td></tr>
-    <tr><td>3</td><td>ownCloud</td><td>Docker container logs and <code>owncloud.log</code> inside the data volume</td></tr>
-    <tr><td>4</td><td>WireGuard</td><td>wg-easy container log</td></tr>
-    <tr><td>5</td><td>OpenVPN</td><td>systemd journal, <code>/var/log/openvpn/status.log</code> (connected clients), installer log</td></tr>
-    <tr><td>6</td><td>Nginx</td><td><code>/var/log/nginx/ms-&lt;component&gt;.access.log</code> and <code>.error.log</code></td></tr>
-    <tr><td>7</td><td>fail2ban</td><td><code>/var/log/fail2ban.log</code></td></tr>
-    <tr><td>8</td><td>UFW</td><td><code>/var/log/ufw.log</code> or the kernel log; Docker-fix blocks tagged <code>[UFW DOCKER BLOCK]</code></td></tr>
-    <tr><td>9</td><td>SSH</td><td>systemd journal and <code>/var/log/auth.log</code></td></tr>
-    <tr><td>10</td><td>Certificates</td><td><code>/var/log/letsencrypt/letsencrypt.log</code></td></tr>
-    <tr><td>11</td><td>Security updates</td><td><code>/var/log/unattended-upgrades/</code></td></tr>
+    <tr><td>SSH drops in a menu or mid-install</td><td>The script keeps running in tmux. Run the same command again and you're back on the same screen.</td></tr>
+    <tr><td>You start it in a second window</td><td>"Already running" → 1) Open it ★ attaches to the same screen</td></tr>
+    <tr><td>Reboot or killed process mid-install</td><td>The lock is released automatically. On the next start apt is repaired, then you're offered 1) Resume ★ / 2) Roll back / 0) Decide later.</td></tr>
+    <tr><td>An install step fails</td><td>1) Retry ★ · 2) View log · 3) Keep and go back · 0) Roll back what it added</td></tr>
+    <tr><td>Docker Hub rate-limits downloads</td><td>Image pulls retry automatically with back-off</td></tr>
+    <tr><td>A component stops later</td><td>Self-healing restarts it and leaves a local alert</td></tr>
+    <tr><td>Upstream changes</td><td>Installs use pinned, tested versions; upgrades happen only when you choose</td></tr>
    </tbody>
   </table>
   </div>
-  <p>Container logs are capped at 3 × 10 MB per container and are deleted when a component is uninstalled or erased.</p>
  </div>
 </section>
 
-<section class="band alt" id="files">
+<section class="band alt" id="remove">
+ <div class="in grid2">
+  <div>
+   <h2>Uninstall one component</h2>
+   <p>Each component menu › <kbd>9</kbd>. It shows what will be removed and which firewall rules are <b>kept</b> because others still use them. Then: keep or delete its data, type its name, done. Every other component is re-checked and shown afterwards. Docker, the web proxy, fail2ban and other components are untouched.</p>
+  </div>
+  <div>
+   <h2>Erase everything</h2>
+   <p>Main menu › <kbd>11</kbd>. Type <code>ERASE EVERYTHING</code>, then a 10-second countdown that any key or Ctrl+C cancels. It removes every component, Docker, Nginx, certificates, backups, self-healing and the script's files. <b>The firewall stays on and your SSH port stays open.</b> No backup is made.</p>
+  </div>
+ </div>
+</section>
+
+<section class="band" id="files">
  <div class="in">
   <h2>Where things live on the server</h2>
   <div class="scroll">
   <table class="stack">
    <thead><tr><th>Path</th><th>Contents</th></tr></thead>
    <tbody>
-    <tr><td><code>/etc/master_script/state.conf</code></td><td>Your answers: domains, e-mail, ports</td></tr>
-    <tr><td><code>/etc/master_script/gates/</code></td><td>One marker file per passed stage</td></tr>
-    <tr><td><code>/etc/master_script/backup/</code></td><td>Copies of configs before each edit</td></tr>
-    <tr><td><code>/opt/master_script/jitsi/</code></td><td>docker-jitsi-meet release, .env and cfg/</td></tr>
-    <tr><td><code>/opt/master_script/owncloud/</code></td><td>Compose file and .env (data in Docker volumes)</td></tr>
-    <tr><td><code>/opt/master_script/wireguard/</code></td><td>wg-easy compose file and .env</td></tr>
-    <tr><td><code>/opt/master_script/openvpn/</code></td><td>angristan installer and its log</td></tr>
-    <tr><td><code>/root/ovpn-clients/</code></td><td>OpenVPN client profiles (.ovpn)</td></tr>
-    <tr><td><code>/root/ms-backups/</code></td><td>ownCloud backups made from the menu</td></tr>
-    <tr><td><code>/var/log/master_script.log</code></td><td>Full log of every run</td></tr>
+    <tr><td><code>/etc/master_script/</code></td><td>settings, check status, config backups, local alerts, backup public key</td></tr>
+    <tr><td><code>/opt/master_script/jitsi/</code> · <code>owncloud/</code></td><td>compose files and settings (ownCloud data in Docker volumes)</td></tr>
+    <tr><td><code>/opt/master_script/openvpn/</code> · <code>wg/</code></td><td>pinned VPN installers and their logs</td></tr>
+    <tr><td><code>/root/ovpn-clients/</code> · <code>/root/wg-clients/</code></td><td>VPN client profiles</td></tr>
+    <tr><td><code>/var/backups/master_script/</code></td><td>encrypted backups</td></tr>
+    <tr><td><code>/var/log/master_script.log</code></td><td>what the script did (3 days, no secrets)</td></tr>
    </tbody>
   </table>
   </div>
+  <h3>Pinned, tested versions</h3>
+  <p>docker-jitsi-meet <code>stable-11509-2</code> · ownCloud <code>10.16.8</code> (MariaDB <code>10.11</code>, Redis <code>7</code>) · angristan/openvpn-install <code>b330a02</code> · angristan/wireguard-install <code>76c22c1</code></p>
  </div>
 </section>
 
-<section class="band" id="tests">
+<section class="band alt" id="tests">
  <div class="in">
-  <h2>Tested before release; the first real-server run completes it</h2>
+  <h2>Tested before release</h2>
   <div class="scroll">
   <table class="stack res">
    <thead><tr><th>Area</th><th>Result</th><th>How</th></tr></thead>
    <tbody>
-    <tr><td>Script quality</td><td class="pass">Passed</td><td>shellcheck at all levels and bash -n: no findings</td></tr>
-    <tr><td>Logs menu (v1.1.0)</td><td class="pass">Passed</td><td>View, picker, follow with Ctrl+C back to menu, IP search across logs, not-installed message</td></tr>
-    <tr><td>Helper logic</td><td class="pass">32 / 32</td><td>Unit tests: state, input checks, port claims, UFW rule parsing, stage order</td></tr>
-    <tr><td>Menus and gates</td><td class="pass">Passed</td><td>Scripted key presses: locked stages, failed gate with retry, both erase cancels</td></tr>
-    <tr><td>ownCloud</td><td class="pass">Passed</td><td>Real containers: install, DB/Redis not published, users, Marketplace, backup, uninstall</td></tr>
-    <tr><td>Nginx</td><td class="pass">Passed</td><td>Real nginx -t and requests: ACME, redirect, 444 drop, proxy, HSTS, site removal</td></tr>
-    <tr><td>fail2ban, UFW, SSH</td><td class="pass">Passed</td><td>fail2ban -t, UFW dry-run, iptables-restore --test, sshd -T over cloud-init</td></tr>
-    <tr><td>Jitsi, wg-easy, OpenVPN, certificates, enabling UFW</td><td class="todo">Real server</td><td>Test sandbox blocked their registries/hosts and had no systemd</td></tr>
+    <tr><td>Code quality</td><td class="pass">Passed</td><td>shellcheck at every level and bash -n: no findings</td></tr>
+    <tr><td>Helpers</td><td class="pass">51 / 51</td><td>Numbers + Enter = 0, 0 = back, answers file never executed, secrets not logged, firewall ownership, privacy checks</td></tr>
+    <tr><td>Menus</td><td class="pass">Passed</td><td>Scripted walk through every main-menu entry, invalid input, both erase cancellations</td></tr>
+    <tr><td>ownCloud end to end</td><td class="pass">Passed</td><td>Real containers: guided install, encrypted backup, uninstall with data deletion, restore with the private key (users back), self-healing, rollback</td></tr>
+    <tr><td>Nginx, fail2ban, UFW, SSH configs</td><td class="pass">Passed</td><td>nginx -t, fail2ban -t and fail2ban-regex, UFW dry runs, sshd -T</td></tr>
+    <tr><td>Jitsi, OpenVPN, WireGuard live, real certificates, firewall on</td><td class="todo">Real server</td><td>The test sandbox has no systemd and blocks some registries; their logic was checked against the pinned upstream code</td></tr>
    </tbody>
   </table>
   </div>
  </div>
 </section>
 
-<section class="band alt" id="decisions">
- <div class="in grid2">
-  <div>
-   <h2>Design choices</h2>
-   <table>
-    <tbody>
-     <tr><td>Front proxy</td><td>Host Nginx + certbot</td></tr>
-     <tr><td>OpenVPN</td><td>angristan/openvpn-install</td></tr>
-     <tr><td>WireGuard</td><td>wg-easy (Docker, web UI)</td></tr>
-     <tr><td>ownCloud</td><td>ownCloud 10 Classic with Marketplace</td></tr>
-     <tr><td>Jitsi auth</td><td>Secure Domain + guests</td></tr>
-     <tr><td>Hardening extras</td><td>SSH hardening, auto security updates, Docker/UFW leak fix</td></tr>
-     <tr><td>Layout</td><td>Single file script</td></tr>
-     <tr><td>Domains</td><td>Subdomains per service</td></tr>
-     <tr><td>Menu style</td><td>Numbered text menu</td></tr>
-     <tr><td>Erase</td><td>Everything, SSH kept; no backup; phrase + 10 s countdown</td></tr>
-    </tbody>
-   </table>
-  </div>
-  <div>
-   <h2>Upstream versions checked 16 Dec 2026</h2>
-   <table>
-    <tbody>
-     <tr><td>Jitsi Meet</td><td>docker-jitsi-meet stable-11509-2 (newest stable read at install time)</td></tr>
-     <tr><td>ownCloud</td><td>owncloud/server 10.16.8 (newest 10.x read at install time)</td></tr>
-     <tr><td>OpenVPN</td><td>angristan/openvpn-install, current master (command-line mode)</td></tr>
-     <tr><td>WireGuard</td><td>wg-easy 15.x (v15.5.0)</td></tr>
-    </tbody>
-   </table>
-  </div>
- </div>
-</section>
-
-<footer class="band"><div class="in">User guide for master_script.sh v1.1.0</div></footer>
+<footer class="band"><div class="in">User guide for master_script.sh v3.0.0</div></footer>
 
 <script>
 {
