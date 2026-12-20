@@ -73,7 +73,7 @@ footer{font-size:14px;color:var(--mute)}
  <div class="in">
   <h1>Master script: a private communication server, guided by numbers</h1>
   <p>One file, <code>master_script.sh</code>, turns a fresh Ubuntu Server 24.04 or 26.04 into video meetings (Jitsi), file sharing (ownCloud) and two VPNs (OpenVPN, WireGuard). It's secured with a firewall and fail2ban, backed up with encryption only you can open, and run from simple numbered menus where Enter always means Back.</p>
-  <p class="note">master_script.sh v3.2.0 · Ubuntu Server 24.04 / 26.04</p>
+  <p class="note">master_script.sh v3.2.1 · Ubuntu Server 24.04 / 26.04</p>
   <ol class="pipe">
    <li><b>Jitsi Meet</b><span>meetings · own certificate</span></li>
    <li><b>ownCloud</b><span>files · own certificate</span></li>
@@ -152,7 +152,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
    </div>
   </div>
   <pre class="term" aria-label="Example main screen"><span class="c">╔══════════════════════════════════════════════════╗
-║  MASTER SCRIPT v3.2.0 | Ubuntu 24.04 | server    ║
+║  MASTER SCRIPT v3.2.1 | Ubuntu 24.04 | server    ║
 ╚══════════════════════════════════════════════════╝</span>
    1) Jitsi Meet      <span class="g">✅</span> meet.example.com · 4 containers
    2) ownCloud        <span class="y">⚠ </span> cloud.example.com · cert 9 days
@@ -347,6 +347,8 @@ sudo bash master_script.sh --status         # status only</pre></div>
     <tr><td>Jitsi third-party calls</td><td>Off: no Gravatar or external requests, no public STUN, no peer-to-peer</td></tr>
     <tr><td>ownCloud phone-home</td><td>Update checker off</td></tr>
     <tr><td>Alerts</td><td>Local only: the dashboard and the SSH login message</td></tr>
+    <tr><td>Broken web proxy</td><td>Self-repair before every reload (Ubuntu 26.04 duplicate settings, sites with deleted certificates, broken links, missing default certificate); the real Nginx error is shown if it still fails</td></tr>
+    <tr><td>Failed certificate requests</td><td>Port 80 is checked locally first, so Let's Encrypt (5 failures per hour) is only asked when it can succeed</td></tr>
     <tr><td>Generated passwords</td><td>Shown once, never stored</td></tr>
     <tr><td>Backups</td><td>Encrypted; the server can't open them</td></tr>
     <tr><td>Leftovers</td><td>Tools › Wipe traces: logs, root's shell history, temp files, old backups</td></tr>
@@ -460,6 +462,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
    <tbody>
     <tr><td>Code quality</td><td class="pass">Passed</td><td>shellcheck at every level and bash -n: no findings</td></tr>
     <tr><td>Helpers</td><td class="pass">51 / 51</td><td>Numbers + Enter = 0, 0 = back, answers file never executed, secrets not logged, firewall ownership, privacy checks</td></tr>
+    <tr><td>Web proxy repair (v3.2.1)</td><td class="pass">17 / 17</td><td>Reproduced the Ubuntu 26.04 "server_tokens is duplicate" failure and a site with a deleted certificate: both healed; port 80 checked before Let's Encrypt; unfixable config shows the real error and never asks Let's Encrypt</td></tr>
     <tr><td>Questions first (v3.2.0)</td><td class="pass">15 / 15</td><td>All four components ask everything first; summary lists every answer, passwords hidden; Back installs and saves nothing; Change an answer; answers file prints the summary and starts</td></tr>
     <tr><td>Jitsi live (v3.2.0)</td><td class="pass">8 / 8</td><td>Real containers through the script: web answers over HTTPS within seconds (IPv6 crash loop and false wait-timeout fixed), host user created, guests on, peer-to-peer and third-party requests off, password not logged, clean uninstall</td></tr>
     <tr><td>Firewall (v3.1.0)</td><td class="pass">25 / 25</td><td>Real UFW rules: allow-lists incl. Docker route rules, re-apply keeps them, SSH keeps your IP, last-IP and self-block refused, ranges, blocks first, unblock, delete protection, ownership on uninstall, on/off screen</td></tr>
@@ -473,7 +476,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
  </div>
 </section>
 
-<footer class="band"><div class="in">User guide for master_script.sh v3.2.0</div></footer>
+<footer class="band"><div class="in">User guide for master_script.sh v3.2.1</div></footer>
 
 <script>
 {
