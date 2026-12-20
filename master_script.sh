@@ -14,7 +14,7 @@
 #               bash master_script.sh --help
 # =============================================================================
 
-MS_VERSION="3.2.0"
+MS_VERSION="3.2.1"
 
 # ---- paths (overridable for testing) ----------------------------------------
 MS_ETC="${MS_ETC:-/etc/master_script}"
@@ -686,9 +686,73 @@ maxretry = 5
 EOF
 }
 
+# nginx_conf_sets directive → 0 if Ubuntu's nginx.conf already sets it (uncommented)
+nginx_conf_sets() { grep -qE "^[[:space:]]*$1[[:space:]]" /etc/nginx/nginx.conf 2>/dev/null; }
+# nginx_fix_duplicates → removes directives from OUR files that Nginx reports as duplicate
+nginx_fix_duplicates() {
+  local i line file num dir
+  for i in 1 2 3 4 5; do
+    line="$(nginx -t 2>&1 | grep -E '"[a-z_]+" directive is duplicate in /etc/nginx/(conf\.d|snippets|sites-available|sites-enabled)/ms-[^:]+:[0-9]+' | head -n1)"
+    [[ -z "$line" ]] && return 0
+    dir="$(sed -nE 's/.*"([a-z_]+)" directive is duplicate.*/\1/p' <<<"$line")"
+    file="$(sed -nE 's/.* in (\/etc\/nginx\/[^:]+):([0-9]+).*/\1/p' <<<"$line")"
+    num="$(sed -nE 's/.* in \/etc\/nginx\/[^:]+:([0-9]+).*/\1/p' <<<"$line")"
+    [[ -f "$file" && "$num" =~ ^[0-9]+$ ]] || return 0
+    sed -i "${num}d" "$(readlink -f "$file")"
+    info "Removed '$dir' from $(basename "$file") — Ubuntu's nginx.conf already sets it."
+  done
+}
+# nginx_repair → fixes what commonly breaks "nginx -t" after reinstalls or failed installs
+nginx_repair() {
+  local f link cert comp
+  mkdir -p /etc/nginx/snippets /etc/nginx/conf.d /etc/nginx/sites-available /etc/nginx/sites-enabled "$MS_ACME_ROOT/.well-known/acme-challenge"
+  # the catch-all site (serves the Let's Encrypt check on port 80) must be on, Ubuntu's default off
+  if [[ -f /etc/nginx/sites-available/ms-00-default.conf ]]; then
+    ln -sf /etc/nginx/sites-available/ms-00-default.conf /etc/nginx/sites-enabled/ms-00-default.conf
+    [[ -e /etc/nginx/sites-enabled/default ]] && { rm -f /etc/nginx/sites-enabled/default; info "Turned off Ubuntu's default Nginx site."; }
+  fi
+  # broken links left behind by removed sites or modules
+  for link in /etc/nginx/sites-enabled/* /etc/nginx/modules-enabled/*; do
+    [[ -L "$link" && ! -e "$link" ]] && { rm -f "$link"; warn "Removed a broken Nginx link: $(basename "$link")"; }
+  done
+  # the default self-signed certificate used by the catch-all site
+  if [[ ! -s /etc/ssl/certs/ssl-cert-snakeoil.pem || ! -s /etc/ssl/private/ssl-cert-snakeoil.key ]]; then
+    command -v make-ssl-cert >/dev/null 2>&1 || apt_install ssl-cert >>"$MS_LOG" 2>&1
+    make-ssl-cert generate-default-snakeoil --force-overwrite >>"$MS_LOG" 2>&1 && info "Re-created the default self-signed certificate."
+  fi
+  nginx_fix_duplicates
+  # sites whose certificate no longer exists (e.g. after a reset of Let's Encrypt)
+  for f in /etc/nginx/sites-enabled/*; do
+    [[ -e "$f" ]] || continue
+    cert="$(sed -nE 's/^[[:space:]]*ssl_certificate[[:space:]]+([^;]+);.*/\1/p' "$f" | head -n1)"
+    [[ -z "$cert" || -s "$cert" ]] && continue
+    comp="$(basename "$f" .conf)"; comp="${comp#ms-}"
+    rm -f "$f"
+    warn "Turned off the Nginx site '$(basename "$f")': its certificate is missing ($cert)."
+    [[ " ${APPS[*]} " == *" $comp "* ]] && echo "    Reinstall ${STAGE_TITLE[$comp]:-$comp} to get a new certificate and switch it back on."
+  done
+}
+# nginx_reload → test, repair if needed, show the real error if it still fails
 nginx_reload() {
-  if nginx -t >>"$MS_LOG" 2>&1; then systemctl reload nginx >>"$MS_LOG" 2>&1; return $?; fi
-  err "nginx -t failed — configuration NOT reloaded. Check: nginx -t"; return 1
+  if ! nginx -t >>"$MS_LOG" 2>&1; then
+    nginx_repair
+    if ! nginx -t >>"$MS_LOG" 2>&1; then
+      err "Nginx rejected its configuration — not reloaded. Nginx says:"
+      nginx -t 2>&1 | grep -E 'emerg|error|failed' | head -n 5 | sed 's/^/    /'
+      return 1
+    fi
+  fi
+  systemctl reload nginx >>"$MS_LOG" 2>&1 || systemctl restart nginx >>"$MS_LOG" 2>&1
+  sleep 1   # let the new workers take over before anything is checked
+}
+# acme_selftest domain → 0 when port 80 on this server serves the challenge folder for that name
+acme_selftest() {
+  local d="$1" tok got
+  mkdir -p "$MS_ACME_ROOT/.well-known/acme-challenge"
+  tok="ms-selftest-$(gen_pass 12)"; echo "$tok" >"$MS_ACME_ROOT/.well-known/acme-challenge/$tok"
+  got="$(curl -s --noproxy '*' --max-time 10 -H "Host: $d" "http://127.0.0.1/.well-known/acme-challenge/$tok" 2>/dev/null)"
+  rm -f "$MS_ACME_ROOT/.well-known/acme-challenge/$tok"
+  [[ "$got" == "$tok" ]]
 }
 
 # ensure_cert domain → issues/keeps a Let's Encrypt cert (webroot)
@@ -715,6 +779,17 @@ ensure_cert() {   # ensure_cert domain [skip_dns(0|1)]
     pick c "" "What now?" "Check again $STAR" "Continue anyway (server behind NAT / DNS proxy)"
     case "$c" in 1) sleep 2; continue ;; 2) break ;; *) return 1 ;; esac
   done
+  if ! acme_selftest "$d"; then
+    info "Port 80 does not serve the certificate check yet — repairing the web proxy…"
+    nginx_reload >/dev/null 2>&1 || nginx_reload
+    if ! acme_selftest "$d"; then
+      err "This server's port 80 does not serve the Let's Encrypt check folder for $d."
+      echo "    Not asking Let's Encrypt (it allows only 5 failed tries per hour)."
+      echo "    Nginx test:"; nginx -t 2>&1 | tail -n 3 | sed 's/^/      /'
+      return 1
+    fi
+  fi
+  ok "Port 80 serves the certificate check for $d"
   run "Requesting Let's Encrypt certificate for $d" \
     certbot certonly --webroot -w "$MS_ACME_ROOT" -d "$d" --non-interactive --agree-tos \
       -m "$email" --cert-name "$d" --deploy-hook "systemctl reload nginx" || return 1
@@ -1076,6 +1151,7 @@ nginx_supports_http2_directive() {
 proxy_present() { [[ -f /etc/nginx/sites-available/ms-00-default.conf ]] && command -v nginx >/dev/null 2>&1; }
 ensure_proxy() {   # installs Nginx + certbot if missing (no questions)
   if proxy_present && systemctl is-active --quiet nginx; then
+    nginx_reload || return 1                                          # repair and load OUR configuration
     ufw_has web || { ufw_open web 80 tcp; ufw_open web 443 tcp; }   # re-open if closed after the last web app left
     port_claim web "80/tcp 443/tcp"; return 0
   fi
@@ -1090,12 +1166,12 @@ ensure_proxy() {   # installs Nginx + certbot if missing (no questions)
   mkdir -p "$MS_ACME_ROOT/.well-known/acme-challenge"
   if [[ -e /etc/nginx/sites-enabled/default ]]; then backup_file /etc/nginx/sites-available/default; rm -f /etc/nginx/sites-enabled/default; fi
 
-  cat >/etc/nginx/conf.d/ms-base.conf <<'EOF'
-# managed by master_script (TLS settings live in snippets/ms-ssl.conf, per server,
-# because Ubuntu's nginx.conf already sets ssl_protocols/ssl_prefer_server_ciphers)
-server_tokens off;
-map $http_upgrade $ms_connection_upgrade { default upgrade; '' close; }
-EOF
+  # Only add what Ubuntu's nginx.conf doesn't already set (26.04 sets server_tokens itself)
+  {
+    echo "# managed by master_script (TLS settings live in snippets/ms-ssl.conf, per server)"
+    nginx_conf_sets server_tokens || echo "server_tokens off;"
+    echo "map \$http_upgrade \$ms_connection_upgrade { default upgrade; '' close; }"
+  } >/etc/nginx/conf.d/ms-base.conf
   cat >/etc/nginx/snippets/ms-ssl.conf <<'EOF'
 # managed by master_script
 ssl_protocols TLSv1.2 TLSv1.3;

@@ -67,7 +67,7 @@ questions, using an answers file. That's optional; see *Answers file* below.
 
 ```
 ╔══════════════════════════════════════════════════════════════╗
-║  MASTER SCRIPT v3.2.0 | Ubuntu 24.04 | server                ║
+║  MASTER SCRIPT v3.2.1 | Ubuntu 24.04 | server                ║
 ╚══════════════════════════════════════════════════════════════╝
    1) Jitsi Meet      ✅ meet.example.com · 4 containers
    2) ownCloud        ⚠  cloud.example.com · certificate expires in 9 days
@@ -205,6 +205,13 @@ component.
 - **Alerts stay local:** they show on the dashboard and in the SSH login message. Nothing is sent anywhere.
 - **Wipe traces** (Tools): clears the script's logs, root's shell history, temporary files
   and old backups. The components keep working.
+
+- **Self-repairing web proxy:** before every reload the Nginx configuration is tested. Common
+  breakages are repaired automatically: a setting Ubuntu's `nginx.conf` already has (Ubuntu
+  26.04), a site whose certificate was deleted, broken links, or a missing default certificate.
+  If something still fails, the real Nginx error is shown.
+- **Let's Encrypt is asked only when it can succeed:** the script first checks locally that port 80
+  serves the challenge folder for the domain. Let's Encrypt allows only 5 failed tries per hour.
 
 > Let's Encrypt certificates are published in public Certificate Transparency logs, so a
 > domain you use for Jitsi or ownCloud becomes publicly visible. VPNs need no domain.
