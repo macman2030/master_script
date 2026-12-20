@@ -73,7 +73,7 @@ footer{font-size:14px;color:var(--mute)}
  <div class="in">
   <h1>Master script: a private communication server, guided by numbers</h1>
   <p>One file, <code>master_script.sh</code>, turns a fresh Ubuntu Server 24.04 or 26.04 into video meetings (Jitsi), file sharing (ownCloud) and two VPNs (OpenVPN, WireGuard). It's secured with a firewall and fail2ban, backed up with encryption only you can open, and run from simple numbered menus where Enter always means Back.</p>
-  <p class="note">master_script.sh v3.1.0 · Ubuntu Server 24.04 / 26.04</p>
+  <p class="note">master_script.sh v3.2.0 · Ubuntu Server 24.04 / 26.04</p>
   <ol class="pipe">
    <li><b>Jitsi Meet</b><span>meetings · own certificate</span></li>
    <li><b>ownCloud</b><span>files · own certificate</span></li>
@@ -152,7 +152,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
    </div>
   </div>
   <pre class="term" aria-label="Example main screen"><span class="c">╔══════════════════════════════════════════════════╗
-║  MASTER SCRIPT v3.1.0 | Ubuntu 24.04 | server    ║
+║  MASTER SCRIPT v3.2.0 | Ubuntu 24.04 | server    ║
 ╚══════════════════════════════════════════════════╝</span>
    1) Jitsi Meet      <span class="g">✅</span> meet.example.com · 4 containers
    2) ownCloud        <span class="y">⚠ </span> cloud.example.com · cert 9 days
@@ -189,36 +189,38 @@ sudo bash master_script.sh --status         # status only</pre></div>
 └── MAIN MENU (live status on every line · Enter = 0)
     ├── 1) Jitsi Meet
     │     not installed: 1) Install  0) Back
-    │       Step 1/5 Checks · 2/5 Shared parts (Docker + web proxy, automatic)
-    │       Step 3/5 Domain [meet.&lt;domain&gt;] → DNS check (1 Check again ★ 2 Continue 0 Back)
-    │                → its certificate · e-mail asked once [test@test.com]
-    │       Step 4/5 media port [10000] · host user [admin] · password · guests 1) Yes ★
-    │       Step 5/5 install pinned release · privacy settings · 10000/udp · ✔ check
+    │       Step 1/4 Questions: public IP (first time) · domain [meet.&lt;domain&gt;] + DNS check
+    │                (1 Check again ★ 2 Continue 0 Back) · e-mail (first time) [test@test.com]
+    │                · media port [10000] · host user [admin] · password · guests 1) Yes ★
+    │       Summary: 1) Start ★  2) Change an answer  0) Back (nothing installed)
+    │       Step 2/4 Prerequisites (Docker + web proxy, automatic)
+    │       Step 3/4 Certificate · Step 4/4 install pinned release · privacy · 10000/udp · ✔ check
     │     installed: 1 Add user · 2 Delete user · 3 Change password · 4 List users
     │                5 Guests on/off · 6 Restart/Stop/Start/Status · 7 Upgrade
     │                8 Logs · 9 Uninstall · 0 Back
     ├── 2) ownCloud
     │     not installed: 1) Install  0) Back
-    │       Steps 1–3 as Jitsi (domain [cloud.&lt;domain&gt;])
-    │       Step 4/5 admin [admin] · password · max upload [10G] · 2FA (TOTP) 1) Yes ★
-    │       Step 5/5 pinned image · MariaDB + Redis private · no phone-home · fail2ban jail
+    │       Step 1/4 Questions: domain [cloud.&lt;domain&gt;] + DNS check · admin [admin]
+    │                · password · max upload [10G] · 2FA (TOTP) 1) Yes ★ → Summary
+    │       Steps 2–3 as Jitsi · Step 4/4 pinned image · MariaDB + Redis private
+    │                · no phone-home · fail2ban jail · ✔ check
     │     installed: 1 Add user · 2 Delete user · 3 Reset password · 4 List users
     │                5 Reset admin password · 6 Apps &amp; Marketplace · 7 Upgrade · 8 Logs
     │                9 Uninstall · 10 Maintenance on/off · 11 occ command
     │                12 Restart/Stop/Start/Status · 0 Back
     ├── 3) OpenVPN   (no domain · no Docker · no web proxy)
     │     not installed: 1) Install  0) Back
-    │       Step 1/3 Checks · Step 2/3 protocol 1) UDP ★ 2) TCP · port [1194]
+    │       Step 1/3 Questions: protocol 1) UDP ★ 2) TCP · port [1194]
     │         client DNS 1) Cloudflare ★ 2) Quad9 3) Google 4) AdGuard · address [public IP]
-    │         first client [client1] · password-protect 2) No ★
-    │       Step 3/3 pinned installer · 1194/udp · first .ovpn · ✔ check
+    │         first client [client1] · password-protect 2) No ★ → Summary
+    │       Step 2/3 Prerequisites · Step 3/3 pinned installer · 1194/udp · first .ovpn · ✔
     │     installed: 1 Add client · 2 List · 3 Revoke · 4 Renew · 5 Restart/Status
     │                8 Logs · 9 Uninstall · 0 Back
     ├── 4) WireGuard (no domain · no Docker · no web proxy)
     │     old wg-easy found: 1) Remove old wg-easy ★  0) Back
     │     not installed: 1) Install  0) Back
-    │       Step 1/3 Checks · Step 2/3 port [51820] · client DNS · address · first client
-    │       Step 3/3 pinned installer · 51820/udp · QR code + .conf · ✔ check
+    │       Step 1/3 Questions: port [51820] · client DNS · address · first client → Summary
+    │       Step 2/3 Prerequisites · Step 3/3 pinned installer · 51820/udp · QR + .conf · ✔
     │     installed: 1 Add client (QR) · 2 List · 3 Revoke · 4 Show QR · 5 Server status
     │                6 Restart/Stop/Start · 8 Logs · 9 Uninstall · 0 Back
     ├── 5) Firewall &amp; SSH (optional, never blocks components)
@@ -250,14 +252,14 @@ sudo bash master_script.sh --status         # status only</pre></div>
 
 <section class="band alt" id="install">
  <div class="in">
-  <h2>Pick a component and it installs everything it needs, including its own certificate</h2>
-  <p>Nothing is locked: install components in any order. If one component's domain isn't ready yet, only that component waits. Each install ends with a real check of the component, so nothing is left half-working.</p>
+  <h2>Every install asks all its questions first, then installs</h2>
+  <p>Nothing is locked: install components in any order. Each install asks everything it needs up front, checks the domain's DNS right away, shows a summary, and changes nothing until you choose <b>1) Start</b>. If one component's domain isn't ready yet, only that component waits.</p>
   <ol class="steps">
-   <li><span class="n">1</span><div><b>Checks</b> (once per run): Ubuntu version, disk, RAM warning, package lists, basic tools. The public IP is read from the server itself, with no outside service involved, and you confirm it once. Behind NAT, you type it in.</div></li>
-   <li><span class="n">2</span><div><b>Shared parts, automatic:</b> Docker and the Nginx web proxy, installed silently when missing. The web proxy registers 80/443. OpenVPN and WireGuard skip this step.</div></li>
-   <li><span class="n">3</span><div><b>Domain &amp; certificate</b> (Jitsi, ownCloud): the FQDN with a suggestion, then a DNS check. If DNS isn't ready: <b>1) Check again ★ · 2) Continue anyway · 0) Back</b>. Then it issues <b>its own</b> Let's Encrypt certificate. The e-mail is asked once, with <code>test@test.com</code> suggested.</div></li>
-   <li><span class="n">4</span><div><b>Settings:</b> only real inputs are typed (ports, users, passwords, client names). Everything else is a numbered choice with ★ on the recommended option. A generated password is shown once and never stored.</div></li>
-   <li><span class="n">5</span><div><b>Install &amp; check:</b> pinned, tested version · firewall rules · privacy settings.<span class="gate">Gate: <b>✔ GATE PASSED</b>, or ✖ with the reason → <b>1) Retry ★ · 2) View log · 3) Keep and go back · 0) Roll back</b> (removes only what this install added).</span></div></li>
+   <li><span class="n">1</span><div><b>Questions</b> (nothing installed yet): public IP (first time only, read from the server itself, no outside service), the component's <b>domain with an immediate DNS check</b> (<b>1) Check again ★ · 2) Continue anyway · 0) Back</b>), the Let's Encrypt e-mail (first time, <code>test@test.com</code> suggested), then ports, users, passwords and options. VPNs never ask for a domain. A generated password is shown once and never stored.</div></li>
+   <li><span class="n">✓</span><div><b>Summary:</b> every answer on one screen, passwords hidden, plus what will be installed. <b>1) Start the install ★ · 2) Change an answer · 0) Back</b> (nothing was installed or changed).</div></li>
+   <li><span class="n">2</span><div><b>Prerequisites, automatic:</b> packages, Docker and the Nginx web proxy (80/443) when missing. VPNs: packages only.</div></li>
+   <li><span class="n">3</span><div><b>Certificate</b> (Jitsi, ownCloud): its own Let's Encrypt certificate for its own domain.</div></li>
+   <li><span class="n">4</span><div><b>Install &amp; check:</b> pinned, tested version · firewall rules · privacy settings.<span class="gate">Gate: <b>✔ GATE PASSED</b>, or ✖ with the reason → <b>1) Retry ★ · 2) View log · 3) Keep and go back · 0) Roll back</b> (removes only what this install added).</span></div></li>
   </ol>
  </div>
 </section>
@@ -458,18 +460,20 @@ sudo bash master_script.sh --status         # status only</pre></div>
    <tbody>
     <tr><td>Code quality</td><td class="pass">Passed</td><td>shellcheck at every level and bash -n: no findings</td></tr>
     <tr><td>Helpers</td><td class="pass">51 / 51</td><td>Numbers + Enter = 0, 0 = back, answers file never executed, secrets not logged, firewall ownership, privacy checks</td></tr>
+    <tr><td>Questions first (v3.2.0)</td><td class="pass">15 / 15</td><td>All four components ask everything first; summary lists every answer, passwords hidden; Back installs and saves nothing; Change an answer; answers file prints the summary and starts</td></tr>
+    <tr><td>Jitsi live (v3.2.0)</td><td class="pass">8 / 8</td><td>Real containers through the script: web answers over HTTPS within seconds (IPv6 crash loop and false wait-timeout fixed), host user created, guests on, peer-to-peer and third-party requests off, password not logged, clean uninstall</td></tr>
     <tr><td>Firewall (v3.1.0)</td><td class="pass">25 / 25</td><td>Real UFW rules: allow-lists incl. Docker route rules, re-apply keeps them, SSH keeps your IP, last-IP and self-block refused, ranges, blocks first, unblock, delete protection, ownership on uninstall, on/off screen</td></tr>
     <tr><td>Menus</td><td class="pass">Passed</td><td>Scripted walk through every main-menu entry, invalid input, both erase cancellations</td></tr>
     <tr><td>ownCloud end to end</td><td class="pass">Passed</td><td>Real containers: guided install, encrypted backup, uninstall with data deletion, restore with the private key (users back), self-healing, rollback</td></tr>
     <tr><td>Nginx, fail2ban, UFW, SSH configs</td><td class="pass">Passed</td><td>nginx -t, fail2ban -t and fail2ban-regex, UFW dry runs, sshd -T</td></tr>
-    <tr><td>Jitsi, OpenVPN, WireGuard live, real certificates, firewall on</td><td class="todo">Real server</td><td>The test sandbox has no systemd and blocks some registries; their logic was checked against the pinned upstream code</td></tr>
+    <tr><td>OpenVPN, WireGuard live, real certificates, firewall on</td><td class="todo">Real server</td><td>The test sandbox has no systemd and blocks some registries; their logic was checked against the pinned upstream code</td></tr>
    </tbody>
   </table>
   </div>
  </div>
 </section>
 
-<footer class="band"><div class="in">User guide for master_script.sh v3.1.0</div></footer>
+<footer class="band"><div class="in">User guide for master_script.sh v3.2.0</div></footer>
 
 <script>
 {
