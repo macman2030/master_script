@@ -50,7 +50,8 @@ questions, using an answers file. That's optional; see *Answers file* below.
 - **★ marks the recommended choice.** Nothing is forced.
 - **Typed inputs show a suggestion in [brackets].** Enter accepts it, `0` goes back.
   The Let's Encrypt e-mail suggests `test@test.com`.
-- **Guided steps.** Every install shows `Step 3/5 · Domain & certificate` and ends with a
+- **Questions first.** Every install asks everything it needs up front, shows a summary to
+  confirm, and only then installs. Steps are numbered (`Step 3/4 · Certificate`) and the install ends with a
   check: `✔ GATE PASSED` or `✖ GATE FAILED` + reason → `1) Retry ★ 2) View log
   3) Keep and go back · 0) Roll back`.
 - **Survives SSH disconnects.** The menu runs inside `tmux`. If your connection drops,
@@ -66,7 +67,7 @@ questions, using an answers file. That's optional; see *Answers file* below.
 
 ```
 ╔══════════════════════════════════════════════════════════════╗
-║  MASTER SCRIPT v3.1.0 | Ubuntu 24.04 | server                ║
+║  MASTER SCRIPT v3.2.0 | Ubuntu 24.04 | server                ║
 ╚══════════════════════════════════════════════════════════════╝
    1) Jitsi Meet      ✅ meet.example.com · 4 containers
    2) ownCloud        ⚠  cloud.example.com · certificate expires in 9 days
@@ -88,15 +89,31 @@ Each component menu ends the same way: **8 = Logs · 9 = Uninstall · 0 = Back**
 
 ---
 
-## Installing a component
+## Installing a component: questions first, then the install
+
+Nothing is installed or changed until you confirm the summary.
 
 | Step | Jitsi / ownCloud | OpenVPN / WireGuard |
 |---|---|---|
-| 1 · Checks | Ubuntu version, disk, RAM, packages, public IP (read from the server itself; you confirm it once) | same |
-| 2 · Shared parts | Docker + web proxy, installed silently if missing | not needed |
-| 3 · Domain & certificate | Asks the FQDN, checks DNS (`1) Check again ★ · 2) Continue anyway · 0) Back`), issues **its own** certificate | not needed |
-| 4 · Settings | Port, admin user, password, guests / 2FA / upload size | protocol, port, client DNS, address, first client |
-| 5 · Install | Pinned, tested version · firewall rules · checks it works | angristan installer · first client profile / QR code |
+| 1 · Questions | Public IP (first time) · **domain + DNS check right away** (`1) Check again ★ · 2) Continue anyway · 0) Back`) · e-mail (first time, `test@test.com` suggested) · port / admin user / password · guests or 2FA / upload size | Public IP (first time) · protocol / port · client DNS · address clients connect to · first client · profile password |
+| Summary | Every answer (passwords hidden) → `1) Start the install ★ · 2) Change an answer · 0) Back` | same |
+| 2 · Prerequisites | packages, Docker, web proxy (80/443), installed automatically | packages only |
+| 3 · Certificate | its own Let's Encrypt certificate | not needed |
+| 4 · Install & check | pinned version · firewall rules · checks it works | angristan installer · first client profile / QR code |
+
+```
+ Summary — Jitsi Meet
+    Domain                       meet.example.com  (✔ points to 203.0.113.10)
+    Media port                   10000/udp
+    Host user (starts meetings)  admin
+    Host password                •••••••• (set)
+    Guests join with the link    yes
+    Will install                 Docker, web proxy (80/443), certificate, Jitsi (stable-11509-2)
+
+    1) Start the install ★
+    2) Change an answer
+    0) Back (nothing was installed or changed)
+```
 
 Passwords can be typed (asked twice) or generated. A generated password is **shown once and
 never stored**.
@@ -244,7 +261,7 @@ The file is read as plain `KEY=VALUE` text and is never executed.
 
 | Component | Version |
 |---|---|
-| docker-jitsi-meet | `stable-11509-2` |
+| docker-jitsi-meet | `stable-11509-2` (IPv6 off inside Docker: `ENABLE_IPV6=0`) |
 | ownCloud | `10.16.8` (MariaDB `10.11`, Redis `7`) |
 | angristan/openvpn-install | commit `b330a02` |
 | angristan/wireguard-install | commit `76c22c1` |

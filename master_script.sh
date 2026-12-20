@@ -14,7 +14,7 @@
 #               bash master_script.sh --help
 # =============================================================================
 
-MS_VERSION="3.1.0"
+MS_VERSION="3.2.0"
 
 # ---- paths (overridable for testing) ----------------------------------------
 MS_ETC="${MS_ETC:-/etc/master_script}"
@@ -292,6 +292,9 @@ ctr_total()   { docker ps -a --filter "label=com.docker.compose.project=ms-$1" -
 http_code() {
   curl -s --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 15 --resolve "$1:443:127.0.0.1" "https://$1${2:-/}" 2>/dev/null
 }
+
+# https_ok domain [path] → 0 when the site answers 200 (re-checked on every call; use with wait_until)
+https_ok() { [[ "$(http_code "$1" "${2:-/}")" == 200 ]]; }
 
 cert_days_left() {
   local f="/etc/letsencrypt/live/$1/fullchain.pem" end
@@ -689,8 +692,8 @@ nginx_reload() {
 }
 
 # ensure_cert domain → issues/keeps a Let's Encrypt cert (webroot)
-ensure_cert() {
-  local d="$1" email ip a c
+ensure_cert() {   # ensure_cert domain [skip_dns(0|1)]
+  local d="$1" skipdns="${2:-0}" email ip a c
   email="$(state_get LE_EMAIL)"
   if [[ -z "$email" ]]; then
     info "Let's Encrypt asks for an e-mail address (asked once; any address works)."
@@ -702,7 +705,7 @@ ensure_cert() {
   fi
   if [[ -f "/etc/letsencrypt/live/$d/fullchain.pem" ]]; then ok "Certificate for $d already present ($(cert_days_left "$d") days left)"; return 0; fi
   ip="$(public_ip)"
-  while true; do
+  while [[ "$skipdns" != 1 ]]; do
     a="$(resolve_a "$d")"
     [[ "$a" == "$ip" ]] && { ok "DNS: $d → $a"; break; }
     err "DNS for $d points to '${a:-nothing}', but this server is $ip."
@@ -1181,13 +1184,136 @@ latest_oc_tag() {
       | jq -r '.tags[]' 2>/dev/null | grep -E '^10\.[0-9]+\.[0-9]+$' | sort -V | tail -n1
 }
 
-# shared_for comp → steps 1–2 of every web component (checks + Docker + web proxy)
-shared_for() {
-  step 1 "Checks";       preflight     || return 1
-  step 2 "Shared parts"; ensure_docker || { err "Docker could not be installed."; return 1; }
-  ensure_proxy || { err "The web proxy could not be installed."; return 1; }
+# prereqs_web → step "Prerequisites" of a web component (automatic, no questions)
+prereqs_web() {
+  preflight     || return 1
+  ensure_docker || { err "Docker could not be installed."; return 1; }
+  ensure_proxy  || { err "The web proxy could not be installed."; return 1; }
 }
 show_fw_added() { local out; out="$(ufw_specs "$1")"; [[ -n "$out" ]] && { echo "  Firewall rules added:"; printf '%s\n' "$out" | sed "s/^ufw /    /; s/ comment 'ms:.*'//"; }; return 0; }
+
+# =============================================================================
+#  QUESTIONS FIRST — every install asks everything, shows a summary, then installs
+#  Each q_* function:  q_x label → its label · q_x show → its answer · q_x → asks it
+# =============================================================================
+Q_IP=""; Q_EMAIL=""; Q_DOMAIN=""; Q_DNS=""; Q_DNS_FORCE=0
+Q_PORT=""; Q_PROTO=""; Q_USER=""; Q_PASS=""; Q_PASS_SHOW=""; Q_OPT=""; Q_UPLOAD=""; Q_VDNS=""; Q_ENDPOINT=""; Q_CLIENT=""; Q_CPW=0
+
+q_public_ip() {
+  case "${1:-}" in label) echo "Server public IPv4" ;; show) echo "$Q_IP" ;;
+  *) local ip a; ip="${Q_IP:-$(state_get PUBLIC_IP)}"
+     if [[ -z "$ip" ]]; then
+       ip="$(local_ipv4)"
+       if is_private_ipv4 "$ip"; then warn "This server's own address is private ($ip): it is behind NAT."; echo "    Type the PUBLIC IPv4 that clients reach (from your provider's panel)."; ip=""
+       else info "This server's IPv4 (read locally, no outside service asked): ${C_W}$ip${C_0}"; fi
+     fi
+     while true; do
+       ask a PUBLIC_IP "Public IPv4 of this server" "$ip" || return 1
+       valid_ipv4 "$a" && break; warn "Enter an IPv4 address like 203.0.113.10."; [[ -n "${MS_UNATTENDED:-}" ]] && return 1
+     done
+     Q_IP="$a" ;;
+  esac
+}
+q_email() {
+  case "${1:-}" in label) echo "E-mail for Let's Encrypt" ;; show) echo "$Q_EMAIL" ;;
+  *) local e
+     while true; do ask e LE_EMAIL "E-mail for Let's Encrypt (any address works)" "${Q_EMAIL:-test@test.com}" || return 1
+       valid_email "$e" && break; warn "Invalid e-mail."; [[ -n "${MS_UNATTENDED:-}" ]] && return 1; done
+     Q_EMAIL="$e" ;;
+  esac
+}
+# dns_check domain → loop until DNS points here, or the user continues anyway / goes back
+dns_check() {
+  local d="$1" a c ip="${Q_IP:-$(state_get PUBLIC_IP)}"
+  Q_DNS_FORCE=0
+  while true; do
+    a="$(resolve_a "$d")"
+    if [[ "$a" == "$ip" ]]; then ok "DNS: $d → $a"; Q_DNS="✔ points to $a"; return 0; fi
+    err "DNS for $d points to '${a:-nothing}', but this server is $ip."
+    echo "    Create an A record:  $d  →  $ip   (changes can take a few minutes)"
+    [[ -n "${MS_UNATTENDED:-}" ]] && { Q_DNS="✖ not pointing here"; return 1; }
+    PICK_ZERO="Back"
+    pick c "" "What now?" "Check again $STAR" "Continue anyway (server behind NAT / DNS proxy)"
+    case "$c" in 1) sleep 2 ;; 2) Q_DNS="⚠ not pointing here yet — continuing anyway"; Q_DNS_FORCE=1; return 0 ;; *) return 1 ;; esac
+  done
+}
+q_domain_for() {   # q_domain_for comp KEY prefix label
+  local comp="$1" key="$2" prefix="$3" label="$4" d
+  d="${Q_DOMAIN:-$(state_get "DOMAIN_$comp")}"; [[ -z "$d" ]] && d="$(suggest_domain "$prefix")"
+  echo "    $label needs its own subdomain with a DNS A record pointing to ${Q_IP:-$(state_get PUBLIC_IP)}."
+  ask_domain d "$comp" "$key" "$label" "$d" || return 1
+  Q_DOMAIN="$d"; dns_check "$d"
+}
+q_secret() {   # q_secret KEY "label" → Q_PASS
+  local p
+  ask_secret p "$1" "$2"
+  Q_PASS="$p"; Q_PASS_SHOW="•••••••• (set)"
+}
+
+# summary_confirm comp "will install text" q_func… → 0 = start, 1 = back
+summary_confirm() {
+  local comp="$1" extra="$2"; shift 2
+  local qs=("$@") q c i n
+  while true; do
+    title "Summary — ${STAGE_TITLE[$comp]}"
+    for q in "${qs[@]}"; do printf '    %-28s %s\n' "$("$q" label)" "$("$q" show)"; done
+    printf '    %-28s %s\n' "Will install" "$extra"
+    echo
+    if [[ -n "${MS_UNATTENDED:-}" ]]; then info "Answers file: starting the install."; return 0; fi
+    echo "    1) Start the install $STAR"
+    echo "    2) Change an answer"
+    echo "    0) Back (nothing was installed or changed)"
+    choose c 2
+    case "$c" in
+      1) return 0 ;;
+      2) n=1; for q in "${qs[@]}"; do printf '    %d) %s\n' "$n" "$("$q" label)"; n=$((n+1)); done; echo "    0) Back to the summary"
+         choose i "${#qs[@]}" "Change which"; (( i > 0 )) && { "${qs[$((i-1))]}" || true; } ;;
+      *) return 1 ;;
+    esac
+  done
+}
+# ask_all q_func… → asks every question in order; 1 if the user went back
+ask_all() { local q; for q in "$@"; do "$q" || return 1; done; }
+commit_answers() {
+  [[ -n "$Q_IP" ]] && state_set PUBLIC_IP "$Q_IP"
+  [[ -n "$Q_EMAIL" ]] && state_set LE_EMAIL "$Q_EMAIL"
+  return 0
+}
+questions_reset() { Q_IP=""; Q_EMAIL=""; Q_DOMAIN=""; Q_DNS=""; Q_DNS_FORCE=0; Q_PORT=""; Q_PROTO=""; Q_USER=""; Q_PASS=""; Q_PASS_SHOW=""; Q_OPT=""; Q_UPLOAD=""; Q_VDNS=""; Q_ENDPOINT=""; Q_CLIENT=""; Q_CPW=0; }
+# shared_questions web|vpn → the shared questions this install still needs
+shared_questions() {
+  local out=()
+  [[ -z "$(state_get PUBLIC_IP)" ]] && out+=(q_public_ip)
+  [[ "$1" == web && -z "$(state_get LE_EMAIL)" ]] && out+=(q_email)
+  echo "${out[*]}"
+}
+yesno_show() { [[ "$1" == 1 ]] && echo yes || echo no; }
+
+# ---- per-component questions ------------------------------------------------
+q_j_domain() { case "${1:-}" in label) echo "Domain" ;; show) echo "$Q_DOMAIN  ($Q_DNS)" ;; *) q_domain_for jitsi JITSI_DOMAIN meet "Jitsi" ;; esac; }
+q_j_port()   { case "${1:-}" in label) echo "Media port" ;; show) echo "$Q_PORT/udp" ;; *) local p; p="${Q_PORT:-$(state_get JITSI_JVB_PORT)}"; ask_port p jitsi JITSI_PORT "Jitsi media" "${p:-10000}" udp || return 1; Q_PORT="$p" ;; esac; }
+q_j_user()   { case "${1:-}" in label) echo "Host user (starts meetings)" ;; show) echo "$Q_USER" ;; *) local u; while true; do ask u JITSI_ADMIN "Host username (hosts start meetings)" "${Q_USER:-admin}" || return 1; valid_user "$u" && break; warn "Letters, digits, . _ - only."; [[ -n "${MS_UNATTENDED:-}" ]] && return 1; done; Q_USER="$u" ;; esac; }
+q_j_pass()   { case "${1:-}" in label) echo "Host password" ;; show) echo "$Q_PASS_SHOW" ;; *) q_secret JITSI_PASSWORD "Password for ${Q_USER:-the host}" ;; esac; }
+q_j_guests() { case "${1:-}" in label) echo "Guests join with the link" ;; show) yesno_show "$Q_OPT" ;; *) Q_OPT=0; yn JITSI_GUESTS "Allow guests to join with the meeting link (no account)?" yes "hosts still need to log in" && Q_OPT=1; return 0 ;; esac; }
+
+q_o_domain() { case "${1:-}" in label) echo "Domain" ;; show) echo "$Q_DOMAIN  ($Q_DNS)" ;; *) q_domain_for owncloud OWNCLOUD_DOMAIN cloud "ownCloud" ;; esac; }
+q_o_user()   { case "${1:-}" in label) echo "Admin user" ;; show) echo "$Q_USER" ;; *) local u; while true; do ask u OWNCLOUD_ADMIN "Admin username" "${Q_USER:-admin}" || return 1; valid_user "$u" && break; warn "Letters, digits, . _ - only."; [[ -n "${MS_UNATTENDED:-}" ]] && return 1; done; Q_USER="$u" ;; esac; }
+q_o_pass()   { case "${1:-}" in label) echo "Admin password" ;; show) echo "$Q_PASS_SHOW" ;; *) q_secret OWNCLOUD_PASSWORD "Password for ${Q_USER:-the admin}" ;; esac; }
+q_o_upload() { case "${1:-}" in label) echo "Maximum upload size" ;; show) echo "$Q_UPLOAD" ;; *) local b; b="${Q_UPLOAD:-$(state_get OC_MAX_UPLOAD)}"; ask b OWNCLOUD_MAX_UPLOAD "Maximum upload size (e.g. 512M, 10G)" "${b:-10G}" || return 1; [[ "$b" =~ ^[0-9]+[KkMmGg]$ ]] || b=10G; Q_UPLOAD="$b" ;; esac; }
+q_o_totp()   { case "${1:-}" in label) echo "Two-factor login (TOTP)" ;; show) yesno_show "$Q_OPT" ;; *) Q_OPT=0; yn OWNCLOUD_TOTP "Install two-factor login (TOTP)?" yes "adds a second login step" && Q_OPT=1; return 0 ;; esac; }
+
+q_v_proto()  { case "${1:-}" in label) echo "Protocol" ;; show) echo "${Q_PROTO^^}" ;; *) local c; PICK_ZERO="Default (UDP)"; pick c OPENVPN_PROTOCOL "Protocol:" "UDP $STAR — faster" "TCP — for networks that block UDP"; [[ "$c" == 2 || "$c" == tcp ]] && Q_PROTO=tcp || Q_PROTO=udp ;; esac; }
+q_v_port()   { case "${1:-}" in label) echo "Port" ;; show) echo "$Q_PORT/$Q_PROTO" ;; *) local p; ask_port p openvpn OPENVPN_PORT "OpenVPN" "${Q_PORT:-1194}" "${Q_PROTO:-udp}" || return 1; Q_PORT="$p" ;; esac; }
+q_w_port()   { case "${1:-}" in label) echo "Port" ;; show) echo "$Q_PORT/udp" ;; *) local p; ask_port p wireguard WIREGUARD_PORT "WireGuard" "${Q_PORT:-51820}" udp || return 1; Q_PORT="$p" ;; esac; }
+q_vdns_o()   { case "${1:-}" in label) echo "DNS for VPN clients" ;; show) echo "$Q_VDNS" ;; *) vpn_dns_pick Q_VDNS OPENVPN_DNS ;; esac; }
+q_vdns_w()   { case "${1:-}" in label) echo "DNS for VPN clients" ;; show) echo "$Q_VDNS" ;; *) vpn_dns_pick Q_VDNS WIREGUARD_DNS ;; esac; }
+q_endpoint_for() { local e; e="${Q_ENDPOINT:-${Q_IP:-$(state_get PUBLIC_IP)}}"; ask e "$1" "Address clients connect to (IP or hostname)" "$e" || return 1; Q_ENDPOINT="$e"; }
+q_v_endp()   { case "${1:-}" in label) echo "Clients connect to" ;; show) echo "$Q_ENDPOINT" ;; *) q_endpoint_for OPENVPN_ENDPOINT ;; esac; }
+q_w_endp()   { case "${1:-}" in label) echo "Clients connect to" ;; show) echo "$Q_ENDPOINT" ;; *) q_endpoint_for WIREGUARD_ENDPOINT ;; esac; }
+q_client_for() { local c; while true; do ask c "$1" "First client name" "${Q_CLIENT:-client1}" || return 1; valid_user "$c" && break; warn "Letters, digits, . _ - only."; [[ -n "${MS_UNATTENDED:-}" ]] && return 1; done; Q_CLIENT="$c"; }
+q_v_client() { case "${1:-}" in label) echo "First client" ;; show) echo "$Q_CLIENT" ;; *) q_client_for OPENVPN_CLIENT ;; esac; }
+q_w_client() { case "${1:-}" in label) echo "First client" ;; show) echo "$Q_CLIENT" ;; *) q_client_for WIREGUARD_CLIENT ;; esac; }
+q_v_cpw()    { case "${1:-}" in label) echo "Client profile password" ;; show) yesno_show "$Q_CPW" ;; *) Q_CPW=0; yn OPENVPN_CLIENT_PASSWORD "Protect the first client's profile with a password?" no "simpler on phones" && Q_CPW=1; return 0 ;; esac; }
 
 # =============================================================================
 #  JITSI MEET (docker-jitsi-meet, pinned release)
@@ -1214,31 +1340,27 @@ jitsi_privacy_env() {   # no Gravatar/external requests, no public STUN, no peer
   set_env "$env" ENABLE_THIRD_PARTY_REQUESTS 0
   set_env "$env" JVB_DISABLE_STUN 1
   set_env "$env" ENABLE_P2P 0
+  set_env "$env" ENABLE_IPV6 0      # Docker networks have no IPv6: without this the web container crash-loops
 }
 
 stage_jitsi() {
   title "Install Jitsi Meet"
-  local d jvb user pass guests dir="$MS_OPT/jitsi" env tz
-  steps_begin jitsi 5
-  shared_for jitsi || { gate_fail jitsi "A required part could not be installed (see above)."; return 1; }
+  local dir="$MS_OPT/jitsi" env tz qs
+  questions_reset
+  echo "  ${C_BOLD}Step 1/4 · Questions${C_0} (nothing is installed or changed yet)"
+  read -r -a qs <<<"$(shared_questions web) q_j_domain q_j_port q_j_user q_j_pass q_j_guests"
+  ask_all "${qs[@]}" || { info "Cancelled — nothing was installed."; return 1; }
+  summary_confirm jitsi "Docker, web proxy (80/443), certificate, Jitsi ($PIN_JITSI)" "${qs[@]}" \
+    || { info "Cancelled — nothing was installed."; return 1; }
+  commit_answers; state_set DOMAIN_jitsi "$Q_DOMAIN"
 
-  step 3 "Domain & certificate"
-  echo "    Jitsi needs its own subdomain pointing to $(public_ip)."
-  d="$(state_get DOMAIN_jitsi)"; [[ -z "$d" ]] && d="$(suggest_domain meet)"
-  ask_domain d jitsi JITSI_DOMAIN "Jitsi" "$d" || { gate_fail jitsi "Cancelled."; return 1; }
-  state_set DOMAIN_jitsi "$d"
-  ensure_cert "$d" || { gate_fail jitsi "No certificate for $d."; return 1; }
-
-  step 4 "Settings"
-  jvb="$(state_get JITSI_JVB_PORT)"
-  ask_port jvb jitsi JITSI_PORT "Jitsi media" "${jvb:-10000}" udp || { gate_fail jitsi "Cancelled."; return 1; }
+  steps_begin jitsi 4
+  step 2 "Prerequisites"; prereqs_web || { gate_fail jitsi "A required part could not be installed (see above)."; return 1; }
   check_port_free jitsi 8000 tcp || { gate_fail jitsi "Internal port 127.0.0.1:8000 is taken."; return 1; }
-  user="admin"; ask user JITSI_ADMIN "Host username (hosts start meetings)" "admin" || { gate_fail jitsi "Cancelled."; return 1; }
-  valid_user "$user" || { gate_fail jitsi "Invalid username (letters, digits, . _ -)."; return 1; }
-  ask_secret pass JITSI_PASSWORD "Password for $user"
-  guests=1; yn JITSI_GUESTS "Allow guests to join with the meeting link (no account)?" yes "hosts still need to log in" || guests=0
+  check_port_free jitsi "$Q_PORT" udp || { gate_fail jitsi "Port $Q_PORT/udp became busy."; return 1; }
+  step 3 "Certificate"; ensure_cert "$Q_DOMAIN" "$Q_DNS_FORCE" || { gate_fail jitsi "No certificate for $Q_DOMAIN."; return 1; }
 
-  step 5 "Install"
+  step 4 "Install & check"
   if [[ ! -f "$dir/.env" ]]; then
     jitsi_fetch_release "$PIN_JITSI" "$dir" || { gate_fail jitsi "Download failed."; return 1; }
     cp "$dir/env.example" "$dir/.env"
@@ -1251,14 +1373,14 @@ stage_jitsi() {
   set_env "$env" HTTP_PORT "127.0.0.1:8000"
   set_env "$env" HTTPS_PORT "127.0.0.1:8443"
   set_env "$env" TZ "$tz"
-  set_env "$env" PUBLIC_URL "https://$d"
+  set_env "$env" PUBLIC_URL "https://$Q_DOMAIN"
   set_env "$env" JVB_ADVERTISE_IPS "$(public_ip)"
-  set_env "$env" JVB_PORT "$jvb"
+  set_env "$env" JVB_PORT "$Q_PORT"
   set_env "$env" ENABLE_LETSENCRYPT 0
   set_env "$env" ENABLE_HTTP_REDIRECT 0
   set_env "$env" ENABLE_AUTH 1
   set_env "$env" AUTH_TYPE internal
-  set_env "$env" ENABLE_GUESTS "$guests"
+  set_env "$env" ENABLE_GUESTS "$Q_OPT"
   set_env "$env" ENABLE_LOBBY 1
   set_env "$env" ENABLE_PREJOIN_PAGE 1
   jitsi_privacy_env "$env"
@@ -1267,15 +1389,16 @@ stage_jitsi() {
 
   run "Pulling Jitsi images (a few minutes)" retry 3 compose jitsi pull || { gate_fail jitsi "Image pull failed."; return 1; }
   run "Starting Jitsi" compose jitsi up -d || { gate_fail jitsi "docker compose up failed."; return 1; }
-  port_claim jitsi "$jvb/udp 8000/tcp"; state_set JITSI_JVB_PORT "$jvb"
-  ufw_open jitsi "$jvb" udp
-  [[ "$(state_get DOCKER_UFW_FIX)" == "1" ]] && ufw_route_open jitsi "$jvb" udp
-  nginx_site jitsi "$d" 8000 16m || { gate_fail jitsi "Nginx site failed."; return 1; }
-  wait_until 120 "Waiting for Jitsi to answer" test "$(http_code "$d")" = 200 || true
+  port_claim jitsi "$Q_PORT/udp 8000/tcp"; state_set JITSI_JVB_PORT "$Q_PORT"
+  ufw_open jitsi "$Q_PORT" udp
+  [[ "$(state_get DOCKER_UFW_FIX)" == "1" ]] && ufw_route_open jitsi "$Q_PORT" udp
+  nginx_site jitsi "$Q_DOMAIN" 8000 16m || { gate_fail jitsi "Nginx site failed."; return 1; }
+  wait_until 180 "Waiting for Jitsi to answer" https_ok "$Q_DOMAIN" || true
   wait_until 90 "Waiting for the user database" jitsi_prosody about || true
-  run "Creating host user $user" jitsi_prosody register "$user" "$JITSI_XMPP_DOMAIN" "$pass" || warn "Create the user later: Jitsi › 1) Add user"
+  run "Creating host user $Q_USER" jitsi_prosody register "$Q_USER" "$JITSI_XMPP_DOMAIN" "$Q_PASS" || warn "Create the user later: Jitsi › 1) Add user"
+  Q_PASS=""
 
-  if verify_jitsi; then gate_pass jitsi; steps_end; echo "    Open: ${C_W}https://$d${C_0}"; show_fw_added jitsi
+  if verify_jitsi; then gate_pass jitsi; steps_end; echo "    Open: ${C_W}https://$Q_DOMAIN${C_0}"; show_fw_added jitsi
   else gate_fail jitsi "$VERIFY_MSG"; return 1; fi
 }
 verify_jitsi() {
@@ -1367,67 +1490,57 @@ oc_installed() { occ status --output=json 2>/dev/null | grep -q '"installed":tru
 
 stage_owncloud() {
   title "Install ownCloud"
-  local d dir="$MS_OPT/owncloud" env="$MS_OPT/owncloud/.env" admin pass body totp gw
-  steps_begin owncloud 5
-  shared_for owncloud || { gate_fail owncloud "A required part could not be installed (see above)."; return 1; }
+  local dir="$MS_OPT/owncloud" env="$MS_OPT/owncloud/.env" gw qs
+  questions_reset
+  echo "  ${C_BOLD}Step 1/4 · Questions${C_0} (nothing is installed or changed yet)"
+  if [[ -f "$env" ]]; then read -r -a qs <<<"$(shared_questions web) q_o_domain q_o_upload q_o_totp"   # admin already exists
+  else read -r -a qs <<<"$(shared_questions web) q_o_domain q_o_user q_o_pass q_o_upload q_o_totp"; fi
+  ask_all "${qs[@]}" || { info "Cancelled — nothing was installed."; return 1; }
+  summary_confirm owncloud "Docker, web proxy (80/443), certificate, ownCloud $PIN_OWNCLOUD + MariaDB + Redis" "${qs[@]}" \
+    || { info "Cancelled — nothing was installed."; return 1; }
+  commit_answers; state_set DOMAIN_owncloud "$Q_DOMAIN"; state_set OC_MAX_UPLOAD "$Q_UPLOAD"
 
-  step 3 "Domain & certificate"
-  echo "    ownCloud needs its own subdomain pointing to $(public_ip)."
-  d="$(state_get DOMAIN_owncloud)"; [[ -z "$d" ]] && d="$(suggest_domain cloud)"
-  ask_domain d owncloud OWNCLOUD_DOMAIN "ownCloud" "$d" || { gate_fail owncloud "Cancelled."; return 1; }
-  state_set DOMAIN_owncloud "$d"
-  ensure_cert "$d" || { gate_fail owncloud "No certificate for $d."; return 1; }
-
-  step 4 "Settings"
+  steps_begin owncloud 4
+  step 2 "Prerequisites"; prereqs_web || { gate_fail owncloud "A required part could not be installed (see above)."; return 1; }
   check_port_free owncloud 8080 tcp || { gate_fail owncloud "Internal port 127.0.0.1:8080 is taken."; return 1; }
-  body="$(state_get OC_MAX_UPLOAD)"
-  if [[ ! -f "$env" ]]; then
-    admin="admin"; ask admin OWNCLOUD_ADMIN "Admin username" "admin" || { gate_fail owncloud "Cancelled."; return 1; }
-    valid_user "$admin" || { gate_fail owncloud "Invalid username (letters, digits, . _ -)."; return 1; }
-    ask_secret pass OWNCLOUD_PASSWORD "Password for $admin"
-  fi
-  ask body OWNCLOUD_MAX_UPLOAD "Maximum upload size (e.g. 512M, 10G)" "${body:-10G}" || { gate_fail owncloud "Cancelled."; return 1; }
-  [[ "$body" =~ ^[0-9]+[KkMmGg]$ ]] || body=10G
-  state_set OC_MAX_UPLOAD "$body"
-  totp=0; yn OWNCLOUD_TOTP "Install two-factor login (TOTP)?" yes "adds a second login step" && totp=1
+  step 3 "Certificate"; ensure_cert "$Q_DOMAIN" "$Q_DNS_FORCE" || { gate_fail owncloud "No certificate for $Q_DOMAIN."; return 1; }
 
-  step 5 "Install"
+  step 4 "Install & check"
   mkdir -p "$dir"; chmod 700 "$dir"
   if [[ ! -f "$env" ]]; then
     cat >"$env" <<EOF
 OWNCLOUD_VERSION=$PIN_OWNCLOUD
-OWNCLOUD_DOMAIN=$d
-ADMIN_USERNAME=$admin
-ADMIN_PASSWORD=$pass
+OWNCLOUD_DOMAIN=$Q_DOMAIN
+ADMIN_USERNAME=$Q_USER
+ADMIN_PASSWORD=$Q_PASS
 DB_PASSWORD=$(gen_pass 32)
 DB_ROOT_PASSWORD=$(gen_pass 32)
 EOF
     chmod 600 "$env"
   fi
-  set_env "$env" OWNCLOUD_DOMAIN "$d"
+  Q_PASS=""
+  set_env "$env" OWNCLOUD_DOMAIN "$Q_DOMAIN"
   oc_write_compose
   run "Pulling ownCloud, MariaDB and Redis images" retry 3 compose owncloud pull || { gate_fail owncloud "Image pull failed."; return 1; }
   run "Starting ownCloud" compose owncloud up -d || { gate_fail owncloud "docker compose up failed."; return 1; }
   wait_until 300 "Waiting for ownCloud to finish installing" oc_installed || { gate_fail owncloud "ownCloud did not become ready."; return 1; }
 
-  # proxy, security and privacy settings
   gw="$(docker network inspect ms-owncloud_default -f '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null)"
   occ config:system:set overwriteprotocol --value=https >>"$MS_LOG" 2>&1
-  occ config:system:set overwrite.cli.url --value="https://$d" >>"$MS_LOG" 2>&1
+  occ config:system:set overwrite.cli.url --value="https://$Q_DOMAIN" >>"$MS_LOG" 2>&1
   occ config:system:set trusted_proxies 0 --value=127.0.0.1 >>"$MS_LOG" 2>&1
   [[ -n "$gw" ]] && occ config:system:set trusted_proxies 1 --value="$gw" >>"$MS_LOG" 2>&1
   occ config:system:set auth.bruteforce.protection.enabled --value=true --type=boolean >>"$MS_LOG" 2>&1
   occ config:system:set updatechecker --value=false --type=boolean >>"$MS_LOG" 2>&1      # privacy: no phone-home
-  occ config:system:set has_internet_connection --value=true --type=boolean >>"$MS_LOG" 2>&1
   occ background:cron >>"$MS_LOG" 2>&1 || true
   run "Enabling the Marketplace app" occ app:enable market || warn "Marketplace could not be enabled (ownCloud › 6) Apps)."
-  (( totp )) && { run "Installing two-factor login (TOTP)" occ market:install twofactor_totp || warn "TOTP install failed — ownCloud › 6) Apps › install twofactor_totp"; }
+  [[ "$Q_OPT" == 1 ]] && { run "Installing two-factor login (TOTP)" occ market:install twofactor_totp || warn "TOTP install failed — ownCloud › 6) Apps › install twofactor_totp"; }
   set_env "$env" ADMIN_PASSWORD ""      # the install has consumed it; don't keep it on disk
 
-  nginx_site owncloud "$d" 8080 "$body" || { gate_fail owncloud "Nginx site failed."; return 1; }
+  nginx_site owncloud "$Q_DOMAIN" 8080 "$Q_UPLOAD" || { gate_fail owncloud "Nginx site failed."; return 1; }
   port_claim owncloud "8080/tcp"
   if command -v fail2ban-client >/dev/null 2>&1; then f2b_write_owncloud; f2b_reload || true; fi
-  if verify_owncloud; then gate_pass owncloud; steps_end; echo "    Open: ${C_W}https://$d${C_0}"; show_fw_added web
+  if verify_owncloud; then gate_pass owncloud; steps_end; echo "    Open: ${C_W}https://$Q_DOMAIN${C_0}"; show_fw_added web
   else gate_fail owncloud "$VERIFY_MSG"; return 1; fi
 }
 verify_owncloud() {
@@ -1460,35 +1573,31 @@ ovpn() { bash "$OVPN_SCRIPT" --no-color --log "$MS_OPT/openvpn/openvpn-install.l
 
 stage_openvpn() {
   title "Install OpenVPN"
-  local port proto dns client endpoint c pw=0
+  local qs
+  questions_reset
+  echo "  ${C_BOLD}Step 1/3 · Questions${C_0} (nothing is installed or changed yet)"
+  read -r -a qs <<<"$(shared_questions vpn) q_v_proto q_v_port q_vdns_o q_v_endp q_v_client q_v_cpw"
+  ask_all "${qs[@]}" || { info "Cancelled — nothing was installed."; return 1; }
+  summary_confirm openvpn "OpenVPN (angristan installer ${PIN_OVPN_COMMIT:0:7}) — no domain, no Docker" "${qs[@]}" \
+    || { info "Cancelled — nothing was installed."; return 1; }
+  commit_answers
+
   steps_begin openvpn 3
-  step 1 "Checks"; preflight || { gate_fail openvpn "Basic checks failed."; return 1; }
-
-  step 2 "Settings"
-  PICK_ZERO="Default (UDP)"
-  pick c OPENVPN_PROTOCOL "Protocol:" "UDP $STAR — faster" "TCP — for networks that block UDP"
-  [[ "$c" == 2 || "$c" == tcp ]] && proto=tcp || proto=udp
-  ask_port port openvpn OPENVPN_PORT "OpenVPN" "1194" "$proto" || { gate_fail openvpn "Cancelled."; return 1; }
-  vpn_dns_pick dns OPENVPN_DNS
-  endpoint="$(public_ip)"
-  ask endpoint OPENVPN_ENDPOINT "Address clients connect to (IP or hostname)" "$endpoint" || { gate_fail openvpn "Cancelled."; return 1; }
-  client="client1"; ask client OPENVPN_CLIENT "First client name" "client1" || { gate_fail openvpn "Cancelled."; return 1; }
-  valid_user "$client" || { gate_fail openvpn "Invalid client name (letters, digits, . _ -)."; return 1; }
-  yn OPENVPN_CLIENT_PASSWORD "Protect this client's profile with a password?" no "simpler on phones" && pw=1
-
-  step 3 "Install"
+  step 2 "Prerequisites"; preflight || { gate_fail openvpn "Basic checks failed."; return 1; }
+  check_port_free openvpn "$Q_PORT" "$Q_PROTO" || { gate_fail openvpn "Port $Q_PORT/$Q_PROTO became busy."; return 1; }
+  step 3 "Install & check"
   mkdir -p "$MS_OPT/openvpn" "$MS_OVPN_CLIENTS"; chmod 700 "$MS_OVPN_CLIENTS"
   fetch_pinned angristan/openvpn-install "$PIN_OVPN_COMMIT" openvpn-install.sh "$OVPN_SCRIPT" || { gate_fail openvpn "Download failed."; return 1; }
   if [[ ! -f /etc/openvpn/server/server.conf ]]; then
     info "Installing OpenVPN (2–5 minutes)…"
-    ovpn install --port "$port" --protocol "$proto" --dns "$dns" --endpoint "$endpoint" --no-client >>"$MS_LOG" 2>&1 \
+    ovpn install --port "$Q_PORT" --protocol "$Q_PROTO" --dns "$Q_VDNS" --endpoint "$Q_ENDPOINT" --no-client >>"$MS_LOG" 2>&1 \
       || { gate_fail openvpn "Installer failed — see Logs › OpenVPN."; return 1; }
     ok "OpenVPN server installed."
   fi
-  port_claim openvpn "$port/$proto"; state_set OVPN_PORT "$port"; state_set OVPN_PROTO "$proto"
-  ufw_open openvpn "$port" "$proto"
+  port_claim openvpn "$Q_PORT/$Q_PROTO"; state_set OVPN_PORT "$Q_PORT"; state_set OVPN_PROTO "$Q_PROTO"
+  ufw_open openvpn "$Q_PORT" "$Q_PROTO"
   vpn_forwarding_sync
-  ovpn_add_client "$client" "$pw" || warn "Add the client later: OpenVPN › 1) Add client"
+  ovpn_add_client "$Q_CLIENT" "$Q_CPW" || warn "Add the client later: OpenVPN › 1) Add client"
   if verify_openvpn; then gate_pass openvpn; steps_end; show_fw_added openvpn
   else gate_fail openvpn "$VERIFY_MSG"; return 1; fi
 }
@@ -1532,32 +1641,32 @@ remove_legacy_wg_easy() {
 
 stage_wireguard() {
   title "Install WireGuard"
-  local port dns client endpoint
+  local qs
   if legacy_wg_easy; then warn "The old wg-easy is still installed — remove it first (WireGuard › 1)."; gate_fail wireguard "Old wg-easy present."; return 1; fi
+  questions_reset
+  echo "  ${C_BOLD}Step 1/3 · Questions${C_0} (nothing is installed or changed yet)"
+  read -r -a qs <<<"$(shared_questions vpn) q_w_port q_vdns_w q_w_endp q_w_client"
+  ask_all "${qs[@]}" || { info "Cancelled — nothing was installed."; return 1; }
+  summary_confirm wireguard "WireGuard (angristan installer ${PIN_WG_COMMIT:0:7}) — no domain, no Docker" "${qs[@]}" \
+    || { info "Cancelled — nothing was installed."; return 1; }
+  commit_answers
+
   steps_begin wireguard 3
-  step 1 "Checks"; preflight || { gate_fail wireguard "Basic checks failed."; return 1; }
-
-  step 2 "Settings"
-  ask_port port wireguard WIREGUARD_PORT "WireGuard" "51820" udp || { gate_fail wireguard "Cancelled."; return 1; }
-  vpn_dns_pick dns WIREGUARD_DNS
-  endpoint="$(public_ip)"
-  ask endpoint WIREGUARD_ENDPOINT "Address clients connect to (IP or hostname)" "$endpoint" || { gate_fail wireguard "Cancelled."; return 1; }
-  client="client1"; ask client WIREGUARD_CLIENT "First client name" "client1" || { gate_fail wireguard "Cancelled."; return 1; }
-  valid_user "$client" || { gate_fail wireguard "Invalid client name (letters, digits, . _ -)."; return 1; }
-
-  step 3 "Install"
+  step 2 "Prerequisites"; preflight || { gate_fail wireguard "Basic checks failed."; return 1; }
+  check_port_free wireguard "$Q_PORT" udp || { gate_fail wireguard "Port $Q_PORT/udp became busy."; return 1; }
+  step 3 "Install & check"
   mkdir -p "$MS_OPT/wg" "$MS_WG_CLIENTS"; chmod 700 "$MS_WG_CLIENTS"
   fetch_pinned angristan/wireguard-install "$PIN_WG_COMMIT" wireguard-install.sh "$WG_SCRIPT" || { gate_fail wireguard "Download failed."; return 1; }
   if [[ ! -f /etc/wireguard/params ]]; then
     info "Installing WireGuard (1–3 minutes)…"
-    wgi install --endpoint "$endpoint" --port "$port" --dns "$dns" --no-client >>"$MS_LOG" 2>&1 \
+    wgi install --endpoint "$Q_ENDPOINT" --port "$Q_PORT" --dns "$Q_VDNS" --no-client >>"$MS_LOG" 2>&1 \
       || { gate_fail wireguard "Installer failed — see Logs › WireGuard."; return 1; }
     ok "WireGuard server installed."
   fi
-  port_claim wireguard "$port/udp"; state_set WG_PORT "$port"
-  ufw_open wireguard "$port" udp
+  port_claim wireguard "$Q_PORT/udp"; state_set WG_PORT "$Q_PORT"
+  ufw_open wireguard "$Q_PORT" udp
   vpn_forwarding_sync
-  wg_add_client "$client" || warn "Add the client later: WireGuard › 1) Add client"
+  wg_add_client "$Q_CLIENT" || warn "Add the client later: WireGuard › 1) Add client"
   if verify_wireguard; then gate_pass wireguard; steps_end; show_fw_added wireguard
   else gate_fail wireguard "$VERIFY_MSG"; return 1; fi
 }
@@ -1770,7 +1879,7 @@ restore_component() {   # restore_component comp file
       port_claim jitsi "$port/udp 8000/tcp"; ufw_has jitsi || ufw_open jitsi "$port" udp
       [[ "$(state_get DOCKER_UFW_FIX)" == 1 ]] && ufw_route_open jitsi "$port" udp
       nginx_site jitsi "$d" 8000 16m
-      wait_until 120 "Waiting for Jitsi" test "$(http_code "$d")" = 200 || true ;;
+      wait_until 120 "Waiting for Jitsi" https_ok "$d" || true ;;
     owncloud)
       { preflight && ensure_docker && ensure_proxy; } || { rm -rf "$RESTORE_DIR"; return 1; }
       [[ -f "$MS_OPT/owncloud/docker-compose.yml" ]] && compose owncloud down >>"$MS_LOG" 2>&1
