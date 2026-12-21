@@ -14,7 +14,7 @@
 #               bash master_script.sh --help
 # =============================================================================
 
-MS_VERSION="3.3.0"
+MS_VERSION="3.3.1"
 
 # ---- paths (overridable for testing) ----------------------------------------
 MS_ETC="${MS_ETC:-/etc/master_script}"
@@ -1273,7 +1273,7 @@ show_fw_added() { local out; out="$(ufw_specs "$1")"; [[ -n "$out" ]] && { echo 
 #  Each q_* function:  q_x label → its label · q_x show → its answer · q_x → asks it
 # =============================================================================
 Q_IP=""; Q_EMAIL=""; Q_DOMAIN=""; Q_DNS=""; Q_DNS_FORCE=0
-Q_PORT=""; Q_PROTO=""; Q_USER=""; Q_PASS=""; Q_PASS_SHOW=""; Q_OPT=""; Q_UPLOAD=""; Q_VDNS=""; Q_ENDPOINT=""; Q_CLIENT=""; Q_CPW=0
+Q_PORT=""; Q_PROTO=""; Q_USER=""; Q_PASS=""; Q_PASS_SHOW=""; Q_OPT=""; Q_UPLOAD=""; Q_VDNS=""; Q_ENDPOINT=""; Q_CLIENT=""; Q_CPW=0; Q_LOBBY=1
 
 q_public_ip() {
   case "${1:-}" in label) echo "Server public IPv4" ;; show) echo "$Q_IP" ;;
@@ -1327,9 +1327,11 @@ q_secret() {   # q_secret KEY "label" → Q_PASS
 }
 
 # summary_confirm comp "will install text" q_func… → 0 = start, 1 = back
+# automatic answers: shown in the summary, never asked, not offered under "Change an answer"
+AUTO_QS=" q_j_port q_j_lobby "
 summary_confirm() {
   local comp="$1" extra="$2"; shift 2
-  local qs=("$@") q c i n
+  local qs=("$@") q c i n ed=()
   while true; do
     title "Summary — ${STAGE_TITLE[$comp]}"
     for q in "${qs[@]}"; do printf '    %-28s %s\n' "$("$q" label)" "$("$q" show)"; done
@@ -1342,8 +1344,9 @@ summary_confirm() {
     choose c 2
     case "$c" in
       1) return 0 ;;
-      2) n=1; for q in "${qs[@]}"; do printf '    %d) %s\n' "$n" "$("$q" label)"; n=$((n+1)); done; echo "    0) Back to the summary"
-         choose i "${#qs[@]}" "Change which"; (( i > 0 )) && { "${qs[$((i-1))]}" || true; } ;;
+      2) ed=(); for q in "${qs[@]}"; do [[ "$AUTO_QS" == *" $q "* ]] || ed+=("$q"); done
+         n=1; for q in "${ed[@]}"; do printf '    %d) %s\n' "$n" "$("$q" label)"; n=$((n+1)); done; echo "    0) Back to the summary"
+         choose i "${#ed[@]}" "Change which"; (( i > 0 )) && { "${ed[$((i-1))]}" || true; } ;;
       *) return 1 ;;
     esac
   done
@@ -1355,7 +1358,7 @@ commit_answers() {
   [[ -n "$Q_EMAIL" ]] && state_set LE_EMAIL "$Q_EMAIL"
   return 0
 }
-questions_reset() { Q_IP=""; Q_EMAIL=""; Q_DOMAIN=""; Q_DNS=""; Q_DNS_FORCE=0; Q_PORT=""; Q_PROTO=""; Q_USER=""; Q_PASS=""; Q_PASS_SHOW=""; Q_OPT=""; Q_UPLOAD=""; Q_VDNS=""; Q_ENDPOINT=""; Q_CLIENT=""; Q_CPW=0; }
+questions_reset() { Q_IP=""; Q_EMAIL=""; Q_DOMAIN=""; Q_DNS=""; Q_DNS_FORCE=0; Q_PORT=""; Q_PROTO=""; Q_USER=""; Q_PASS=""; Q_PASS_SHOW=""; Q_OPT=""; Q_UPLOAD=""; Q_VDNS=""; Q_ENDPOINT=""; Q_CLIENT=""; Q_CPW=0; Q_LOBBY=1; }
 # shared_questions web|vpn → the shared questions this install still needs
 shared_questions() {
   local out=()
@@ -1367,7 +1370,21 @@ yesno_show() { [[ "$1" == 1 ]] && echo yes || echo no; }
 
 # ---- per-component questions ------------------------------------------------
 q_j_domain() { case "${1:-}" in label) echo "Domain" ;; show) echo "$Q_DOMAIN  ($Q_DNS)" ;; *) q_domain_for jitsi JITSI_DOMAIN meet "Jitsi" ;; esac; }
-q_j_port()   { case "${1:-}" in label) echo "Media port" ;; show) echo "$Q_PORT/udp" ;; *) local p; p="${Q_PORT:-$(state_get JITSI_JVB_PORT)}"; ask_port p jitsi JITSI_PORT "Jitsi media" "${p:-10000}" udp || return 1; Q_PORT="$p" ;; esac; }
+# media port: never asked — 10000/udp, or the next free port (answers file JITSI_PORT still wins)
+jitsi_auto_port() {
+  local p o
+  if p="$(answer JITSI_PORT)" && valid_port "$p"; then echo "$p"; return; fi
+  p="$(state_get JITSI_JVB_PORT)"; p="${p:-10000}"
+  while (( p < 10100 )); do
+    o="$(port_owner "$p" udp)"
+    if [[ "$o" == jitsi ]] || { [[ -z "$o" ]] && ! port_busy "$p" udp; }; then echo "$p"; return; fi
+    p=$((p+1))
+  done
+  echo 10000
+}
+q_j_port()   { case "${1:-}" in label) echo "Media port" ;; show) if [[ "$Q_PORT" == 10000 ]]; then echo "10000/udp (automatic)"; else echo "$Q_PORT/udp (automatic: 10000 is busy)"; fi ;; *) Q_PORT="$(jitsi_auto_port)" ;; esac; }
+q_j_lobby()  { case "${1:-}" in label) echo "Guests wait in the lobby" ;; show) if [[ "$Q_OPT" != 1 ]]; then echo "— (no guests)"; elif [[ "$Q_LOBBY" == 1 ]]; then echo "yes — a host admits each guest"; else echo "no"; fi ;;
+               *) local a; Q_LOBBY=1; if a="$(answer JITSI_LOBBY)"; then [[ "$a" =~ ^(0|no|n|false)$ ]] && Q_LOBBY=0; fi; return 0 ;; esac; }
 q_j_user()   { case "${1:-}" in label) echo "Host user (starts meetings)" ;; show) echo "$Q_USER" ;; *) local u; while true; do ask u JITSI_ADMIN "Host username (hosts start meetings)" "${Q_USER:-admin}" || return 1; valid_user "$u" && break; warn "Letters, digits, . _ - only."; [[ -n "${MS_UNATTENDED:-}" ]] && return 1; done; Q_USER="$u" ;; esac; }
 q_j_pass()   { case "${1:-}" in label) echo "Host password" ;; show) echo "$Q_PASS_SHOW" ;; *) q_secret JITSI_PASSWORD "Password for ${Q_USER:-the host}" ;; esac; }
 q_j_guests() { case "${1:-}" in label) echo "Guests join with the link" ;; show) yesno_show "$Q_OPT" ;; *) Q_OPT=0; yn JITSI_GUESTS "Allow guests to join with the meeting link (no account)?" yes "hosts still need to log in" && Q_OPT=1; return 0 ;; esac; }
@@ -1431,6 +1448,34 @@ jitsi_fetch_release() {  # jitsi_fetch_release tag destdir (tarball, falls back 
   fi
   rm -rf "$tmp"
 }
+# ---- lobby always on: our own prosody module (no guest is ever promoted to moderator) ----
+JITSI_LOBBY_MOD="ms_lobby_always"
+jitsi_lobby_file() { echo "$MS_OPT/jitsi/cfg/prosody/prosody-plugins-custom/mod_$JITSI_LOBBY_MOD.lua"; }
+jitsi_lobby_on() { [[ "$(get_env "$MS_OPT/jitsi/.env" XMPP_MUC_MODULES)" == *"$JITSI_LOBBY_MOD"* ]]; }
+jitsi_lobby_write() {
+  local f; f="$(jitsi_lobby_file)"; mkdir -p "$(dirname "$f")" || return 1
+  cat >"$f" <<'LUA'
+-- master_script: switch the lobby on for every meeting as soon as a host (owner) is set.
+-- Guests then wait in the lobby until a host admits them. Nobody is ever promoted to host.
+local jid_split = require "util.jid".split;
+module:hook("muc-set-affiliation", function(event)
+    local room = event.room;
+    if not room or event.affiliation ~= "owner" then return; end
+    if jid_split(event.jid) == "focus" then return; end
+    if room._data.lobbyroom then return; end
+    module:log("info", "Lobby on for %s (host joined)", room.jid);
+    prosody.events.fire_event("create-lobby-room", { room = room });
+end);
+LUA
+  jitsi_new_layout && chown -R "$JITSI_UID:$JITSI_UID" "$(dirname "$f")"
+  return 0
+}
+jitsi_lobby_set() {   # jitsi_lobby_set 1|0 → writes the module and the env (apply with compose up -d)
+  local env="$MS_OPT/jitsi/.env"
+  if [[ "$1" == 1 ]]; then jitsi_lobby_write || return 1; set_env "$env" XMPP_MUC_MODULES "$JITSI_LOBBY_MOD"
+  else set_env "$env" XMPP_MUC_MODULES ""; fi
+}
+
 jitsi_privacy_env() {   # no Gravatar/external requests, no public STUN, no peer-to-peer
   local env="$1"
   set_env "$env" ENABLE_THIRD_PARTY_REQUESTS 0
@@ -1444,7 +1489,7 @@ stage_jitsi() {
   local dir="$MS_OPT/jitsi" env tz qs
   questions_reset
   echo "  ${C_BOLD}Step 1/4 · Questions${C_0} (nothing is installed or changed yet)"
-  read -r -a qs <<<"$(shared_questions web) q_j_domain q_j_port q_j_user q_j_pass q_j_guests"
+  read -r -a qs <<<"$(shared_questions web) q_j_domain q_j_port q_j_user q_j_pass q_j_guests q_j_lobby"
   ask_all "${qs[@]}" || { info "Cancelled — nothing was installed."; return 1; }
   summary_confirm jitsi "Docker, web proxy (80/443), certificate, Jitsi ($PIN_JITSI)" "${qs[@]}" \
     || { info "Cancelled — nothing was installed."; return 1; }
@@ -1482,6 +1527,7 @@ stage_jitsi() {
   jitsi_privacy_env "$env"
   chmod 600 "$env"
   jitsi_prepare_dirs || { gate_fail jitsi "Could not prepare the Jitsi data folders."; return 1; }
+  if [[ "$Q_OPT" == 1 && "$Q_LOBBY" == 1 ]]; then jitsi_lobby_set 1; else jitsi_lobby_set 0; fi
 
   run "Pulling Jitsi images (a few minutes)" retry 3 compose jitsi pull || { gate_fail jitsi "Image pull failed."; return 1; }
   run "Starting Jitsi" compose jitsi up -d || { gate_fail jitsi "docker compose up failed."; return 1; }
@@ -2134,6 +2180,15 @@ hc_https() {   # hc_https domain [path]
   return 1
 }
 
+hc_lobby() {   # only when the lobby is switched on: module file present and loaded without error
+  local f n; f="$(jitsi_lobby_file)"
+  [[ -s "$f" ]] || { HC_DETAIL="lobby module file missing"; return 1; }
+  n="$(docker ps -a --filter "label=com.docker.compose.project=ms-jitsi" --format '{{.Names}}' | grep prosody | head -n1)"
+  if [[ -n "$n" ]] && docker logs --tail 400 "$n" 2>&1 | grep -F "$JITSI_LOBBY_MOD" | grep -qiE 'error|fail|not found'; then
+    HC_DETAIL="prosody could not load the lobby module"; HC_BAD_CTRS+=("$n"); return 1
+  fi
+  HC_DETAIL="always on — a host admits each guest"
+}
 hc_fw()      { ufw_has "$1" && { HC_DETAIL="rules present (ms:$1)"; return 0; }; HC_DETAIL="firewall rule missing"; return 1; }
 hc_service() { local st; systemctl is-active --quiet "$1" && { HC_DETAIL="$1 active"; return 0; }; st="$(systemctl is-active "$1" 2>/dev/null)"; HC_DETAIL="$1 is ${st:-down}"; return 1; }
 hc_port()    { port_busy "$1" "$2" && { HC_DETAIL="$1/$2 listening"; return 0; }; HC_DETAIL="nothing listens on $1/$2"; return 1; }
@@ -2152,7 +2207,8 @@ hc_checks() {   # hc_checks comp → 0 when every check passes
       _hc "Web proxy"         hc_proxy
       _hc "Certificate"       hc_cert "$d"
       _hc "Website"           hc_https "$d" /
-      _hc "Firewall"          hc_fw jitsi ;;
+      _hc "Firewall"          hc_fw jitsi
+      if jitsi_lobby_on; then _hc "Lobby"             hc_lobby; fi ;;
     owncloud)
       _hc "Docker"            hc_docker
       _hc "Containers"        hc_containers owncloud 3
@@ -2192,6 +2248,7 @@ health_fix() {   # known fixes, each only when its check failed; then wait for r
         run "Fixing Jitsi folder permissions (containers run as uid $JITSI_UID)" jitsi_prepare_dirs
         run "Restarting Jitsi" compose jitsi up -d --force-recreate
       else
+        [[ "$c" == jitsi ]] && jitsi_lobby_on && [[ ! -s "$(jitsi_lobby_file)" ]] && run "Re-writing the lobby module" jitsi_lobby_write
         run "Starting stopped containers" compose "$c" up -d
         (( ${#HC_BAD_CTRS[@]} )) && run "Restarting ${HC_BAD_CTRS[*]}" docker restart "${HC_BAD_CTRS[@]}"
       fi
@@ -2560,7 +2617,7 @@ export_answers() {
     printf 'COMPONENTS="%s"\n' "$(for s in "${APPS[@]}"; do app_installed "$s" && printf '%s ' "$s"; done)"
     printf 'SECURE=%s\n' "$(gate_ok harden && echo yes || echo no)"
     printf 'LE_EMAIL=%s\n' "$(state_get LE_EMAIL)"
-    printf 'JITSI_DOMAIN=%s\nJITSI_PORT=%s\nJITSI_ADMIN=admin\nJITSI_GUESTS=%s\n' "$(state_get DOMAIN_jitsi)" "$(state_get JITSI_JVB_PORT)" "$(get_env "$MS_OPT/jitsi/.env" ENABLE_GUESTS)"
+    printf 'JITSI_DOMAIN=%s\nJITSI_PORT=%s\nJITSI_ADMIN=admin\nJITSI_GUESTS=%s\nJITSI_LOBBY=%s\n' "$(state_get DOMAIN_jitsi)" "$(state_get JITSI_JVB_PORT)" "$(get_env "$MS_OPT/jitsi/.env" ENABLE_GUESTS)" "$(jitsi_lobby_on && echo 1 || echo 0)"
     printf 'OWNCLOUD_DOMAIN=%s\nOWNCLOUD_ADMIN=%s\nOWNCLOUD_MAX_UPLOAD=%s\nOWNCLOUD_TOTP=yes\n' "$(state_get DOMAIN_owncloud)" "$(get_env "$MS_OPT/owncloud/.env" ADMIN_USERNAME)" "$(state_get OC_MAX_UPLOAD)"
     printf 'OPENVPN_PROTOCOL=%s\nOPENVPN_PORT=%s\nOPENVPN_DNS=cloudflare\nOPENVPN_CLIENT=client1\nOPENVPN_CLIENT_PASSWORD=no\n' "$(state_get OVPN_PROTO)" "$(state_get OVPN_PORT)"
     printf 'WIREGUARD_PORT=%s\nWIREGUARD_DNS=cloudflare\nWIREGUARD_CLIENT=client1\n' "$(state_get WG_PORT)"
@@ -2750,7 +2807,7 @@ menu_jitsi() {
     comp_header "Jitsi Meet › $(state_get DOMAIN_jitsi)" jitsi
     cat <<EOF
     1) Add user             4) List users                      7) Upgrade to a newer version
-    2) Delete user          5) Guests on/off (now: $( [[ "$(get_env "$dir/.env" ENABLE_GUESTS)" == 1 ]] && echo on || echo off))       8) Logs
+    2) Delete user          5) Guests & lobby                   8) Logs
     3) Change password      6) Restart / Stop / Start / Status  9) Uninstall
                                                               10) Health check
     0) Back
@@ -2762,14 +2819,39 @@ EOF
       2) jitsi_list_users; ask u "" "Username to delete" || continue; confirm_name "$u" && run "Deleting $u" jitsi_user_del "$u"; pause ;;
       3) jitsi_list_users; ask u "" "Username" || continue; ask_secret p "" "New password for $u"; run "Changing password for $u" jitsi_user_pass "$u" "$p"; pause ;;
       4) jitsi_list_users; pause ;;
-      5) if [[ "$(get_env "$dir/.env" ENABLE_GUESTS)" == 1 ]]; then set_env "$dir/.env" ENABLE_GUESTS 0; else set_env "$dir/.env" ENABLE_GUESTS 1; fi
-         run "Applying guest setting" compose jitsi up -d; pause ;;
+      5) jitsi_guests_menu ;;
       6) service_menu jitsi; pause ;;
       7) jitsi_upgrade; pause ;;
       8) log_pick jitsi ;;
       9) uninstall_flow jitsi; pause; app_installed jitsi || return ;;
       10) health_menu_item jitsi; pause ;;
       0) return ;;
+    esac
+  done
+}
+jitsi_guests_menu() {
+  local c g l env="$MS_OPT/jitsi/.env"
+  while true; do
+    g=off; [[ "$(get_env "$env" ENABLE_GUESTS)" == 1 ]] && g=on
+    l=off; jitsi_lobby_on && l=on
+    title "Jitsi › Guests & lobby"
+    echo "    Guests join with the link (no account): ${C_W}$g${C_0}"
+    echo "    Guests wait in the lobby until a host admits them: ${C_W}$l${C_0}"
+    [[ "$g" == on && "$l" == off ]] && warn "Guests can walk straight into meetings. Switch the lobby on ★"
+    echo
+    echo "    1) Guests on/off"
+    echo "    2) Lobby always on/off $( [[ "$l" == off ]] && echo "$STAR")"
+    echo "    0) Back"
+    choose c 2
+    case "$c" in
+      1) if [[ "$g" == on ]]; then set_env "$env" ENABLE_GUESTS 0; else set_env "$env" ENABLE_GUESTS 1; fi
+         run "Applying the guest setting" compose jitsi up -d; pause ;;
+      2) if [[ "$l" == on ]]; then jitsi_lobby_set 0; else jitsi_lobby_set 1; fi
+         run "Applying the lobby setting (restarts the meeting service)" compose jitsi up -d
+         if jitsi_lobby_on; then ok "From now on guests wait in the lobby; a host admits them. Meetings already running keep their current setting."
+         else ok "Lobby no longer starts automatically (a host can still switch it on in a meeting)."; fi
+         pause ;;
+      *) return ;;
     esac
   done
 }
