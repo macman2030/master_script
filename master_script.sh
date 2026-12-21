@@ -14,7 +14,7 @@
 #               bash master_script.sh --help
 # =============================================================================
 
-MS_VERSION="3.2.1"
+MS_VERSION="3.3.0"
 
 # ---- paths (overridable for testing) ----------------------------------------
 MS_ETC="${MS_ETC:-/etc/master_script}"
@@ -1127,7 +1127,7 @@ stage_harden() {
   if yn AUTO_UPDATES "Enable automatic security updates?" yes; then harden_unattended || true; fi
 
   privacy_apply
-  if verify_harden; then gate_pass harden; else gate_fail harden "$VERIFY_MSG"; return 1; fi
+  if health_check harden; then gate_pass harden; else gate_fail harden "$HC_FAIL"; return 1; fi
 }
 
 VERIFY_MSG=""
@@ -1395,8 +1395,28 @@ q_v_cpw()    { case "${1:-}" in label) echo "Client profile password" ;; show) y
 #  JITSI MEET (docker-jitsi-meet, pinned release)
 # =============================================================================
 JITSI_XMPP_DOMAIN="meet.jitsi"
-jitsi_prosody() { compose jitsi exec -T prosody prosodyctl --config /config/prosody.cfg.lua "$@"; }
-jitsi_accounts_dir() { echo "$MS_OPT/jitsi/cfg/prosody/config/data/meet%2ejitsi/accounts"; }
+# Jitsi stable-11509 and newer: containers run as uid 1000 with a read-only root; data lives in
+# cfg/storage/*, the generated prosody config in /run. Older releases kept everything under /config.
+JITSI_UID=1000
+jitsi_new_layout() { grep -q 'storage/prosody' "$MS_OPT/jitsi/docker-compose.yml" 2>/dev/null; }
+jitsi_prosody() {
+  local cfg=/config/prosody.cfg.lua; jitsi_new_layout && cfg=/run/prosody/config/prosody.cfg.lua
+  compose jitsi exec -T prosody prosodyctl --config "$cfg" "$@"
+}
+jitsi_accounts_dir() {
+  if jitsi_new_layout; then echo "$MS_OPT/jitsi/cfg/storage/prosody/data/meet%2ejitsi/accounts"
+  else echo "$MS_OPT/jitsi/cfg/prosody/config/data/meet%2ejitsi/accounts"; fi
+}
+jitsi_user_add()  { if jitsi_new_layout; then jitsi_prosody shell user create "$1@$JITSI_XMPP_DOMAIN" "$2"; else jitsi_prosody register "$1" "$JITSI_XMPP_DOMAIN" "$2"; fi; }
+jitsi_user_del()  { if jitsi_new_layout; then jitsi_prosody shell user delete "$1@$JITSI_XMPP_DOMAIN"; else jitsi_prosody deluser "$1@$JITSI_XMPP_DOMAIN"; fi; }
+jitsi_user_pass() { if jitsi_new_layout; then jitsi_prosody shell user password "$1@$JITSI_XMPP_DOMAIN" "$2"; else jitsi_prosody register "$1" "$JITSI_XMPP_DOMAIN" "$2"; fi; }
+# jitsi_prepare_dirs → every folder the compose file mounts, writable by the container user
+jitsi_prepare_dirs() {
+  local c="$MS_OPT/jitsi/cfg"
+  mkdir -p "$c"/{web,web/custom-ca,transcripts,prosody/config,prosody/prosody-plugins-custom,prosody/custom-ca,jicofo,jicofo/custom-ca,jvb,jvb/custom-ca,jigasi,jigasi/custom-ca,jibri,jibri/custom-ca} \
+           "$c"/storage/{web,prosody,transcripts,jibri} "$c"/tmp/web-load-test || return 1
+  if jitsi_new_layout; then chown -R "$JITSI_UID:$JITSI_UID" "$c" || return 1; fi   # /opt/master_script stays root-only (700)
+}
 
 jitsi_fetch_release() {  # jitsi_fetch_release tag destdir (tarball, falls back to git clone)
   local tag="$1" dst="$2" tmp; tmp="$(mktemp -d)"
@@ -1461,7 +1481,7 @@ stage_jitsi() {
   set_env "$env" ENABLE_PREJOIN_PAGE 1
   jitsi_privacy_env "$env"
   chmod 600 "$env"
-  mkdir -p "$dir"/cfg/{web,transcripts,prosody/config,prosody/prosody-plugins-custom,jicofo,jvb,jigasi,jibri}
+  jitsi_prepare_dirs || { gate_fail jitsi "Could not prepare the Jitsi data folders."; return 1; }
 
   run "Pulling Jitsi images (a few minutes)" retry 3 compose jitsi pull || { gate_fail jitsi "Image pull failed."; return 1; }
   run "Starting Jitsi" compose jitsi up -d || { gate_fail jitsi "docker compose up failed."; return 1; }
@@ -1471,11 +1491,11 @@ stage_jitsi() {
   nginx_site jitsi "$Q_DOMAIN" 8000 16m || { gate_fail jitsi "Nginx site failed."; return 1; }
   wait_until 180 "Waiting for Jitsi to answer" https_ok "$Q_DOMAIN" || true
   wait_until 90 "Waiting for the user database" jitsi_prosody about || true
-  run "Creating host user $Q_USER" jitsi_prosody register "$Q_USER" "$JITSI_XMPP_DOMAIN" "$Q_PASS" || warn "Create the user later: Jitsi › 1) Add user"
+  run "Creating host user $Q_USER" jitsi_user_add "$Q_USER" "$Q_PASS" || warn "Create the user later: Jitsi › 1) Add user"
   Q_PASS=""
 
-  if verify_jitsi; then gate_pass jitsi; steps_end; echo "    Open: ${C_W}https://$Q_DOMAIN${C_0}"; show_fw_added jitsi
-  else gate_fail jitsi "$VERIFY_MSG"; return 1; fi
+  if health_check jitsi; then gate_pass jitsi; steps_end; echo "    Open: ${C_W}https://$Q_DOMAIN${C_0}"; show_fw_added jitsi
+  else gate_fail jitsi "$HC_FAIL"; return 1; fi
 }
 verify_jitsi() {
   local d n; d="$(state_get DOMAIN_jitsi)"
@@ -1616,8 +1636,8 @@ EOF
   nginx_site owncloud "$Q_DOMAIN" 8080 "$Q_UPLOAD" || { gate_fail owncloud "Nginx site failed."; return 1; }
   port_claim owncloud "8080/tcp"
   if command -v fail2ban-client >/dev/null 2>&1; then f2b_write_owncloud; f2b_reload || true; fi
-  if verify_owncloud; then gate_pass owncloud; steps_end; echo "    Open: ${C_W}https://$Q_DOMAIN${C_0}"; show_fw_added web
-  else gate_fail owncloud "$VERIFY_MSG"; return 1; fi
+  if health_check owncloud; then gate_pass owncloud; steps_end; echo "    Open: ${C_W}https://$Q_DOMAIN${C_0}"; show_fw_added web
+  else gate_fail owncloud "$HC_FAIL"; return 1; fi
 }
 verify_owncloud() {
   local d; d="$(state_get DOMAIN_owncloud)"
@@ -1674,8 +1694,8 @@ stage_openvpn() {
   ufw_open openvpn "$Q_PORT" "$Q_PROTO"
   vpn_forwarding_sync
   ovpn_add_client "$Q_CLIENT" "$Q_CPW" || warn "Add the client later: OpenVPN › 1) Add client"
-  if verify_openvpn; then gate_pass openvpn; steps_end; show_fw_added openvpn
-  else gate_fail openvpn "$VERIFY_MSG"; return 1; fi
+  if health_check openvpn; then gate_pass openvpn; steps_end; show_fw_added openvpn
+  else gate_fail openvpn "$HC_FAIL"; return 1; fi
 }
 ovpn_add_client() {   # ovpn_add_client name 0|1
   local c="$1" opt=()
@@ -1743,8 +1763,8 @@ stage_wireguard() {
   ufw_open wireguard "$Q_PORT" udp
   vpn_forwarding_sync
   wg_add_client "$Q_CLIENT" || warn "Add the client later: WireGuard › 1) Add client"
-  if verify_wireguard; then gate_pass wireguard; steps_end; show_fw_added wireguard
-  else gate_fail wireguard "$VERIFY_MSG"; return 1; fi
+  if health_check wireguard; then gate_pass wireguard; steps_end; show_fw_added wireguard
+  else gate_fail wireguard "$HC_FAIL"; return 1; fi
 }
 wg_add_client() {
   local c="$1"
@@ -1949,6 +1969,7 @@ restore_component() {   # restore_component comp file
       { preflight && ensure_docker && ensure_proxy; } || { rm -rf "$RESTORE_DIR"; return 1; }
       [[ -f "$MS_OPT/jitsi/docker-compose.yml" ]] && compose jitsi down >>"$MS_LOG" 2>&1
       mkdir -p "$MS_OPT"; rm -rf "${MS_OPT:?}/jitsi"; cp -a "$(rpath "$MS_OPT/jitsi")" "$MS_OPT/jitsi"
+      jitsi_prepare_dirs
       d="$(state_get DOMAIN_jitsi)"; port="$(state_get JITSI_JVB_PORT)"; port="${port:-10000}"
       ensure_cert "$d" || true
       run "Starting Jitsi" compose jitsi up -d
@@ -2047,6 +2068,222 @@ menu_backups() {
       0) return ;;
     esac
   done
+}
+
+# =============================================================================
+#  HEALTH CHECK — after every install and from each component's menu
+#  check → on failure: automatic fixes → check again → still failing: exact error
+# =============================================================================
+HC_FAIL=""; HC_BAD=0; HC_DETAIL=""; HC_QUIET=""; HC_BAD_CTRS=()
+
+_hc() {   # _hc "label" check-function args…
+  local label="$1"; shift; HC_DETAIL=""
+  if "$@"; then
+    [[ -n "$HC_QUIET" ]] || printf '    %s✔%s %-22s %s\n' "$C_G" "$C_0" "$label" "$HC_DETAIL"
+    return 0
+  fi
+  [[ -n "$HC_QUIET" ]] || printf '    %s✖%s %-22s %s%s%s\n' "$C_R" "$C_0" "$label" "$C_Y" "$HC_DETAIL" "$C_0"
+  [[ -z "$HC_FAIL" ]] && HC_FAIL="$label: $HC_DETAIL"
+  HC_BAD=$((HC_BAD+1)); return 1
+}
+
+hc_docker() { docker_ok && { HC_DETAIL="running"; return 0; }; HC_DETAIL="Docker is not running"; return 1; }
+
+hc_containers() {   # hc_containers comp expected-count
+  local comp="$1" want="$2" n st rc started age bad=() total=0 up=0 now; now="$(date +%s)"
+  HC_BAD_CTRS=()
+  while read -r n; do
+    [[ -z "$n" ]] && continue; total=$((total+1))
+    read -r st rc started < <(docker inspect -f '{{.State.Status}} {{.RestartCount}} {{.State.StartedAt}}' "$n" 2>/dev/null)
+    age=$(( now - $(date -d "${started:-now}" +%s 2>/dev/null || echo "$now") ))
+    if [[ "$st" != running ]]; then
+      bad+=("$n $st"); HC_BAD_CTRS+=("$n")
+    elif (( ${rc:-0} >= 3 && age < 90 )); then
+      bad+=("$n keeps restarting ($rc×)"); HC_BAD_CTRS+=("$n")
+    else up=$((up+1)); fi
+  done < <(docker ps -a --filter "label=com.docker.compose.project=ms-$comp" --format '{{.Names}}' 2>/dev/null | sort)
+  if (( total == 0 )); then HC_DETAIL="no containers found"; return 1; fi
+  if (( ${#bad[@]} )); then HC_DETAIL="$(IFS=,; echo "${bad[*]}" | sed 's/,/, /g')"; return 1; fi
+  if (( up < want )); then HC_DETAIL="only $up of $want containers"; return 1; fi
+  HC_DETAIL="$up/$total running"
+}
+
+hc_local_port() {   # the app itself answers on 127.0.0.1:port (no proxy in between)
+  local code; code="$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 10 "http://127.0.0.1:$1/" 2>/dev/null)"
+  [[ -n "$code" && "$code" != 000 ]] && { HC_DETAIL="127.0.0.1:$1 answers (HTTP $code)"; return 0; }
+  HC_DETAIL="nothing answers on 127.0.0.1:$1 — the app is not up"; return 1
+}
+
+hc_proxy() { verify_proxy; local r=$?; HC_DETAIL="$VERIFY_MSG"; return $r; }
+
+hc_cert() {
+  local days; days="$(cert_days_left "$1")"
+  [[ -z "$days" ]] && { HC_DETAIL="no certificate for $1"; return 1; }
+  (( days < 1 )) && { HC_DETAIL="certificate for $1 has expired"; return 1; }
+  HC_DETAIL="valid, $days days left"
+}
+
+hc_https() {   # hc_https domain [path]
+  local code; code="$(http_code "$1" "${2:-/}")"
+  case "$code" in
+    200) HC_DETAIL="https://$1 answers 200"; return 0 ;;
+    502|504) HC_DETAIL="HTTP $code — the web proxy cannot reach the app" ;;
+    000|"")  HC_DETAIL="no answer from https://$1" ;;
+    *)       HC_DETAIL="https://$1 answers HTTP $code (expected 200)" ;;
+  esac
+  return 1
+}
+
+hc_fw()      { ufw_has "$1" && { HC_DETAIL="rules present (ms:$1)"; return 0; }; HC_DETAIL="firewall rule missing"; return 1; }
+hc_service() { local st; systemctl is-active --quiet "$1" && { HC_DETAIL="$1 active"; return 0; }; st="$(systemctl is-active "$1" 2>/dev/null)"; HC_DETAIL="$1 is ${st:-down}"; return 1; }
+hc_port()    { port_busy "$1" "$2" && { HC_DETAIL="$1/$2 listening"; return 0; }; HC_DETAIL="nothing listens on $1/$2"; return 1; }
+hc_ufw_on()  { ufw_active && { HC_DETAIL="on"; return 0; }; HC_DETAIL="the firewall is OFF"; return 1; }
+hc_ssh_rule() { local sp; sp="$(ssh_port)"; ufw status | grep -qE "^$sp/tcp .*ALLOW" && { HC_DETAIL="SSH port $sp allowed"; return 0; }; HC_DETAIL="no rule allows SSH port $sp"; return 1; }
+hc_ssh_listen() { local sp; sp="$(ssh_port)"; port_busy "$sp" tcp && { HC_DETAIL="listening on $sp"; return 0; }; HC_DETAIL="SSH is not listening on $sp"; return 1; }
+hc_jail()    { f2b_jails | grep -qx "$1" && { HC_DETAIL="jail $1 active"; return 0; }; HC_DETAIL="jail $1 is not active"; return 1; }
+
+hc_checks() {   # hc_checks comp → 0 when every check passes
+  local c="$1" d; d="$(state_get "DOMAIN_$c")"; HC_FAIL=""; HC_BAD=0
+  case "$c" in
+    jitsi)
+      _hc "Docker"            hc_docker
+      _hc "Containers"        hc_containers jitsi 4
+      _hc "Jitsi web (local)" hc_local_port 8000
+      _hc "Web proxy"         hc_proxy
+      _hc "Certificate"       hc_cert "$d"
+      _hc "Website"           hc_https "$d" /
+      _hc "Firewall"          hc_fw jitsi ;;
+    owncloud)
+      _hc "Docker"            hc_docker
+      _hc "Containers"        hc_containers owncloud 3
+      _hc "ownCloud (local)"  hc_local_port 8080
+      _hc "Web proxy"         hc_proxy
+      _hc "Certificate"       hc_cert "$d"
+      _hc "Website"           hc_https "$d" /status.php
+      _hc "Firewall"          hc_fw web ;;
+    openvpn)
+      _hc "Service"           hc_service openvpn-server@server
+      _hc "Port"              hc_port "$(state_get OVPN_PORT)" "$(state_get OVPN_PROTO)"
+      _hc "Firewall"          hc_fw openvpn ;;
+    wireguard)
+      _hc "Interface"         hc_service "wg-quick@$(wg_nic)"
+      _hc "Port"              hc_port "$(p="$(state_get WG_PORT)"; echo "${p:-51820}")" udp
+      _hc "Firewall"          hc_fw wireguard ;;
+    harden)
+      _hc "Firewall (UFW)"    hc_ufw_on
+      _hc "SSH rule"          hc_ssh_rule
+      _hc "SSH"               hc_ssh_listen
+      _hc "fail2ban"          hc_service fail2ban
+      _hc "fail2ban SSH jail" hc_jail sshd ;;
+  esac
+  (( HC_BAD == 0 ))
+}
+hc_quiet() { local HC_QUIET=1; hc_checks "$1"; }
+
+hc_unit() { case "$1" in openvpn) echo openvpn-server@server ;; wireguard) echo "wg-quick@$(wg_nic)" ;; harden) echo fail2ban ;; esac; }
+
+health_fix() {   # known fixes, each only when its check failed; then wait for recovery
+  local c="$1" d; d="$(state_get "DOMAIN_$c")"
+  case "$c" in
+    jitsi|owncloud)
+      docker_ok || run "Starting Docker" systemctl restart docker
+      if [[ "$c" == jitsi ]] && jitsi_new_layout \
+         && [[ "$(stat -c %u "$MS_OPT/jitsi/cfg/storage/prosody" 2>/dev/null)" != "$JITSI_UID" || "$(stat -c %u "$MS_OPT/jitsi/cfg/storage/web" 2>/dev/null)" != "$JITSI_UID" ]]; then
+        run "Fixing Jitsi folder permissions (containers run as uid $JITSI_UID)" jitsi_prepare_dirs
+        run "Restarting Jitsi" compose jitsi up -d --force-recreate
+      else
+        run "Starting stopped containers" compose "$c" up -d
+        (( ${#HC_BAD_CTRS[@]} )) && run "Restarting ${HC_BAD_CTRS[*]}" docker restart "${HC_BAD_CTRS[@]}"
+      fi
+      verify_proxy >/dev/null 2>&1 || run "Repairing the web proxy" nginx_reload
+      [[ -n "$d" && -z "$(cert_days_left "$d")" ]] && ensure_cert "$d"
+      hc_fw "$( [[ $c == owncloud ]] && echo web || echo "$c" )" || fw_reapply >/dev/null
+      wait_until 150 "Waiting for ${STAGE_TITLE[$c]:-$c} to recover" hc_quiet "$c" || true ;;
+    openvpn|wireguard)
+      run "Restarting $(hc_unit "$c")" systemctl restart "$(hc_unit "$c")"
+      ufw_has "$c" || fw_reapply >/dev/null
+      wait_until 30 "Waiting for ${STAGE_TITLE[$c]:-$c} to recover" hc_quiet "$c" || true ;;
+    harden)
+      systemctl is-active --quiet fail2ban && f2b_jails | grep -qx sshd || run "Restarting fail2ban" systemctl restart fail2ban
+      ufw_active || warn "The firewall is off: turn it on in Security › Firewall › 1) Firewall on/off."
+      wait_until 20 "Waiting for hardening to recover" hc_quiet harden || true ;;
+  esac
+}
+
+# error lines only, secrets masked, colour codes removed
+hc_filter() {
+  sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g; s/((pass(word)?|secret|token|key)[a-z_]*[=:][[:space:]]*)[^[:space:],;]+/\1•••/Ig' \
+    | grep -iE 'fatal|error|emerg|crit|denied|not writable|failed|panic|exception|cannot|unable|refused|no space|not found|permission' \
+    | grep -viE 'error_log|errorlog|loglevel|log_level' | awk '!seen[$0]++' || true
+}
+hc_mask() { sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g; s/((pass(word)?|secret|token|key)[a-z_]*[=:][[:space:]]*)[^[:space:],;]+/\1•••/Ig'; }
+
+hc_explain() {   # plain-language meaning of well-known errors
+  local t="$1"
+  case "$t" in
+    *"not writable by the container user"*|*"Permission denied"*) echo "A data folder is not writable by the app inside the container (folder owner/permissions)." ;;
+    *"Address family not supported"*)  echo "The app tries to use IPv6, which Docker here does not provide." ;;
+    *"address already in use"*|*"Address already in use"*) echo "Another program already uses a port this app needs (Tools › Server report shows who)." ;;
+    *"no space left"*|*"No space left"*) echo "The disk is full: Tools › Clean up disk." ;;
+    *"Connection refused"*|*"connect() failed (111"*) echo "The web proxy reached the server, but the app is not accepting connections yet." ;;
+    *"certificate"*|*"SSL"*)            echo "A certificate problem: Certificates › Renew, or reinstall the component." ;;
+    *"pull access denied"*|*"manifest unknown"*|*"TLS handshake timeout"*) echo "Docker could not download an image (network or registry problem)." ;;
+    *"OOM"*|*"out of memory"*|*"Killed"*) echo "The server ran out of memory." ;;
+    *) return 1 ;;
+  esac
+}
+
+health_errors() {   # print the exact errors behind the failed check
+  local c="$1" d n st code lines all="" f u; d="$(state_get "DOMAIN_$c")"
+  echo; printf '  %s%sExact error%s\n' "$C_R" "$C_BOLD" "$C_0"
+  printf '    %sFailed check:%s %s\n' "$C_Y" "$C_0" "$HC_FAIL"
+  case "$c" in
+    jitsi|owncloud)
+      local ctrs=("${HC_BAD_CTRS[@]}")
+      if (( ${#ctrs[@]} == 0 )); then
+        if [[ "$c" == jitsi ]]; then mapfile -t ctrs < <(docker ps -a --format '{{.Names}}' --filter "label=com.docker.compose.project=ms-jitsi" | grep -E 'web|prosody')
+        else mapfile -t ctrs < <(docker ps -a --format '{{.Names}}' --filter "label=com.docker.compose.project=ms-owncloud" | grep -E 'owncloud'); fi
+      fi
+      for n in "${ctrs[@]}"; do
+        read -r st code < <(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$n" 2>/dev/null)
+        printf '    %s── %s%s  (%s, exit code %s)\n' "$C_W" "$n" "$C_0" "${st:-missing}" "${code:-?}"
+        lines="$(docker logs --tail 300 "$n" 2>&1 | hc_filter | tail -n 8)"
+        [[ -z "$lines" ]] && lines="$(docker logs --tail 6 "$n" 2>&1 | hc_mask)"
+        [[ -n "$lines" ]] && sed 's/^/       /' <<<"$lines"; all+="$lines"$'\n'
+      done
+      if ! nginx -t >/dev/null 2>&1; then
+        lines="$(nginx -t 2>&1 | grep -E 'emerg|error' | tail -n 3)"; printf '    %s── nginx -t%s\n' "$C_W" "$C_0"; sed 's/^/       /' <<<"$lines"; all+="$lines"$'\n'
+      fi
+      if [[ -n "$d" && -f /var/log/nginx/error.log ]]; then
+        lines="$(grep -F "$d" /var/log/nginx/error.log 2>/dev/null | tail -n 2 | cut -c1-220)"
+        [[ -n "$lines" ]] && { printf '    %s── web proxy log%s\n' "$C_W" "$C_0"; sed 's/^/       /' <<<"$lines"; all+="$lines"$'\n'; }
+      fi ;;
+    openvpn|wireguard|harden)
+      u="$(hc_unit "$c")"
+      printf '    %s── %s%s\n' "$C_W" "$u" "$C_0"
+      lines="$(journalctl -u "$u" -n 120 --no-pager -o cat 2>/dev/null | hc_filter | tail -n 8)"
+      [[ -z "$lines" ]] && lines="$(journalctl -u "$u" -n 6 --no-pager -o cat 2>/dev/null | hc_mask)"
+      sed 's/^/       /' <<<"${lines:-(no log lines)}"; all+="$lines"$'\n' ;;
+  esac
+  log "HEALTH FAIL $c: $HC_FAIL"
+  if f="$(hc_explain "$all$HC_FAIL")"; then printf '    %sWhat it means:%s %s\n' "$C_C" "$C_0" "$f"; fi
+  printf '    %sNext:%s fix the cause above, then run Health check again from the %s menu (Logs has the full log).\n' "$C_C" "$C_0" "${STAGE_TITLE[$c]:-$c}"
+}
+
+health_check() {   # health_check comp → 0 healthy (possibly after an automatic fix)
+  local c="$1" t="${STAGE_TITLE[$1]:-$1}"
+  echo; printf '  %sHealth check · %s%s\n' "$C_BOLD" "$t" "$C_0"
+  if hc_checks "$c"; then ok "$t is healthy."; log "HEALTH OK $c"; return 0; fi
+  echo; info "Troubleshooting automatically…"
+  health_fix "$c"
+  echo "  Checking again:"
+  if hc_checks "$c"; then ok "$t is healthy (fixed automatically)."; log "HEALTH FIXED $c"; return 0; fi
+  health_errors "$c"
+  return 1
+}
+health_menu_item() {   # used by the component menus
+  app_installed "$1" || [[ "$1" == harden ]] || { warn "Not installed."; return; }
+  health_check "$1"
 }
 
 # =============================================================================
@@ -2515,14 +2752,15 @@ menu_jitsi() {
     1) Add user             4) List users                      7) Upgrade to a newer version
     2) Delete user          5) Guests on/off (now: $( [[ "$(get_env "$dir/.env" ENABLE_GUESTS)" == 1 ]] && echo on || echo off))       8) Logs
     3) Change password      6) Restart / Stop / Start / Status  9) Uninstall
+                                                              10) Health check
     0) Back
 EOF
-    choose c 9
+    choose c 10
     case "$c" in
       1) ask u "" "New username" || continue; valid_user "$u" || { warn "Letters, digits, . _ - only."; pause; continue; }
-         ask_secret p "" "Password for $u"; run "Creating $u" jitsi_prosody register "$u" "$JITSI_XMPP_DOMAIN" "$p"; pause ;;
-      2) jitsi_list_users; ask u "" "Username to delete" || continue; confirm_name "$u" && run "Deleting $u" jitsi_prosody deluser "$u@$JITSI_XMPP_DOMAIN"; pause ;;
-      3) jitsi_list_users; ask u "" "Username" || continue; ask_secret p "" "New password for $u"; run "Changing password for $u" jitsi_prosody register "$u" "$JITSI_XMPP_DOMAIN" "$p"; pause ;;
+         ask_secret p "" "Password for $u"; run "Creating $u" jitsi_user_add "$u" "$p"; pause ;;
+      2) jitsi_list_users; ask u "" "Username to delete" || continue; confirm_name "$u" && run "Deleting $u" jitsi_user_del "$u"; pause ;;
+      3) jitsi_list_users; ask u "" "Username" || continue; ask_secret p "" "New password for $u"; run "Changing password for $u" jitsi_user_pass "$u" "$p"; pause ;;
       4) jitsi_list_users; pause ;;
       5) if [[ "$(get_env "$dir/.env" ENABLE_GUESTS)" == 1 ]]; then set_env "$dir/.env" ENABLE_GUESTS 0; else set_env "$dir/.env" ENABLE_GUESTS 1; fi
          run "Applying guest setting" compose jitsi up -d; pause ;;
@@ -2530,6 +2768,7 @@ EOF
       7) jitsi_upgrade; pause ;;
       8) log_pick jitsi ;;
       9) uninstall_flow jitsi; pause; app_installed jitsi || return ;;
+      10) health_menu_item jitsi; pause ;;
       0) return ;;
     esac
   done
@@ -2551,6 +2790,7 @@ jitsi_upgrade() {
   tmp="$(mktemp -d)"; jitsi_fetch_release "$new" "$tmp" || { rm -rf "$tmp"; return 1; }
   ( shopt -s dotglob; for f in "$tmp"/*; do b="$(basename "$f")"; [[ "$b" == ".env" || "$b" == "cfg" ]] && continue; rm -rf "${dir:?}/$b"; cp -a "$f" "$dir/"; done )
   rm -rf "$tmp"; echo "$new" >"$dir/.ms-release"
+  jitsi_prepare_dirs
   run "Pulling new images" retry 3 compose jitsi pull && run "Restarting Jitsi" compose jitsi up -d
   if verify_jitsi; then ok "Jitsi upgraded to $new."; else warn "Jitsi did not come back: $VERIFY_MSG — restore from Backups if needed."; fi
 }
@@ -2584,9 +2824,10 @@ menu_owncloud() {
     2) Delete user          6) Apps & Marketplace       10) Maintenance mode on/off
     3) Reset password       7) Upgrade to a newer version 11) Run an occ command
     4) List users           8) Logs                     12) Restart / Stop / Start / Status
+                                                        13) Health check
     0) Back
 EOF
-    choose c 12
+    choose c 13
     case "$c" in
       1) ask u "" "New username" || continue; valid_user "$u" || { warn "Letters, digits, . _ - only."; pause; continue; }
          n="$u"; ask n "" "Display name" "$u" || continue; ask_secret p "" "Password for $u"
@@ -2602,6 +2843,7 @@ EOF
       10) if occ maintenance:mode 2>/dev/null | grep -q enabled; then run "Maintenance mode OFF" occ maintenance:mode --off; else run "Maintenance mode ON" occ maintenance:mode --on; fi; pause ;;
       11) ask n "" "occ command (e.g. status)" || continue; read -r -a args <<<"$n"; occ "${args[@]}"; pause ;;
       12) service_menu owncloud; pause ;;
+      13) health_menu_item owncloud; pause ;;
       0) return ;;
     esac
   done
@@ -2641,7 +2883,7 @@ menu_openvpn() {
     cat <<EOF
     1) Add client (.ovpn file)    4) Renew a client certificate    8) Logs
     2) List clients               5) Restart / Stop / Start / Status 9) Uninstall
-    3) Revoke a client
+    3) Revoke a client            6) Health check
     0) Back
 EOF
     choose c 9
@@ -2654,6 +2896,7 @@ EOF
       3) ovpn client list; ask u "" "Client to revoke" || continue; confirm_name "$u" && { run "Revoking $u" ovpn client revoke "$u" && rm -f "$MS_OVPN_CLIENTS/$u.ovpn"; }; pause ;;
       4) ovpn client list; ask u "" "Client to renew" || continue; run "Renewing $u" ovpn client renew "$u"; pause ;;
       5) service_menu openvpn; pause ;;
+      6) health_menu_item openvpn; pause ;;
       8) log_pick openvpn ;;
       9) uninstall_flow openvpn; pause; app_installed openvpn || return ;;
       0) return ;;
@@ -2678,7 +2921,7 @@ menu_wireguard() {
     cat <<'EOF'
     1) Add client (QR code + .conf)   4) Show a client's QR code   8) Logs
     2) List clients                   5) Server status             9) Uninstall
-    3) Revoke a client                6) Restart / Stop / Start
+    3) Revoke a client                6) Restart / Stop / Start    7) Health check
     0) Back
 EOF
     choose c 9
@@ -2691,6 +2934,7 @@ EOF
       4) ls -1 "$MS_WG_CLIENTS" 2>/dev/null | sed 's/\.conf$//; s/^/   • /'; ask u "" "Client name" || continue; wg_show_qr "$u"; pause ;;
       5) wgi server status; pause ;;
       6) service_menu wireguard; pause ;;
+      7) health_menu_item wireguard; pause ;;
       8) log_pick wireguard ;;
       9) uninstall_flow wireguard; pause; app_installed wireguard || return ;;
       0) return ;;
@@ -2718,14 +2962,16 @@ menu_security() {
     echo "    3) Firewall rules (who can reach which port)"
     echo "    4) SSH settings (port, key-only login)"
     echo "    5) Automatic security updates"
+    echo "    6) Health check (firewall, SSH, fail2ban)"
     echo "    0) Back"
-    choose c 5
+    choose c 6
     case "$c" in
       1) run_stage harden; pause ;;
       2) fw_onoff_menu ;;
       3) menu_firewall ;;
       4) preflight && harden_ssh; pause ;;
       5) preflight && harden_unattended; pause ;;
+      6) if gate_ok harden; then health_check harden; else warn "Not secured yet: choose 1) first."; fi; pause ;;
       0) return ;;
     esac
   done
