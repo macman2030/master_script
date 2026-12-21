@@ -67,7 +67,7 @@ questions, using an answers file. That's optional; see *Answers file* below.
 
 ```
 ╔══════════════════════════════════════════════════════════════╗
-║  MASTER SCRIPT v3.2.1 | Ubuntu 24.04 | server                ║
+║  MASTER SCRIPT v3.3.0 | Ubuntu 24.04 | server                ║
 ╚══════════════════════════════════════════════════════════════╝
    1) Jitsi Meet      ✅ meet.example.com · 4 containers
    2) ownCloud        ⚠  cloud.example.com · certificate expires in 9 days
@@ -99,7 +99,7 @@ Nothing is installed or changed until you confirm the summary.
 | Summary | Every answer (passwords hidden) → `1) Start the install ★ · 2) Change an answer · 0) Back` | same |
 | 2 · Prerequisites | packages, Docker, web proxy (80/443), installed automatically | packages only |
 | 3 · Certificate | its own Let's Encrypt certificate | not needed |
-| 4 · Install & check | pinned version · firewall rules · checks it works | angristan installer · first client profile / QR code |
+| 4 · Install & check | pinned version · firewall rules · **health check** | angristan installer · first client profile / QR code · **health check** |
 
 ```
  Summary — Jitsi Meet
@@ -117,6 +117,32 @@ Nothing is installed or changed until you confirm the summary.
 
 Passwords can be typed (asked twice) or generated. A generated password is **shown once and
 never stored**.
+
+### Health check after every install
+
+Every install (Jitsi, ownCloud, OpenVPN, WireGuard, hardening) ends with a health check. It is
+also in each component's menu (**Health check**) and in **Firewall & SSH › 6**.
+
+1. **Check** containers or services (running, not restarting), the app on its local port, the
+   web proxy, the certificate, the website over HTTPS and the firewall rules.
+2. **On a failure, fix automatically**: data-folder ownership, start or restart what stopped,
+   web proxy repair, missing certificate, firewall rules. Then check again.
+3. **Still failing**: the failed check, the **exact error lines** from that container or
+   service log (secrets masked), what the error means, and what to do next.
+
+```
+  Health check · Jitsi Meet
+    ✔ Docker                 running
+    ✖ Containers             ms-jitsi-web-1 restarting
+    ✖ Jitsi web (local)      nothing answers on 127.0.0.1:8000 — the app is not up
+➜ Troubleshooting automatically…
+  ✔ Fixing Jitsi folder permissions (containers run as uid 1000)
+  ✔ Restarting Jitsi
+  Checking again:
+    ✔ Containers             4/4 running
+    ✔ Website                https://meet.example.com answers 200
+✔ Jitsi Meet is healthy (fixed automatically).
+```
 
 ---
 

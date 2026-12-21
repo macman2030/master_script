@@ -73,7 +73,7 @@ footer{font-size:14px;color:var(--mute)}
  <div class="in">
   <h1>Master script: a private communication server, guided by numbers</h1>
   <p>One file, <code>master_script.sh</code>, turns a fresh Ubuntu Server 24.04 or 26.04 into video meetings (Jitsi), file sharing (ownCloud) and two VPNs (OpenVPN, WireGuard). It's secured with a firewall and fail2ban, backed up with encryption only you can open, and run from simple numbered menus where Enter always means Back.</p>
-  <p class="note">master_script.sh v3.2.1 · Ubuntu Server 24.04 / 26.04</p>
+  <p class="note">master_script.sh v3.3.0 · Ubuntu Server 24.04 / 26.04</p>
   <ol class="pipe">
    <li><b>Jitsi Meet</b><span>meetings · own certificate</span></li>
    <li><b>ownCloud</b><span>files · own certificate</span></li>
@@ -152,7 +152,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
    </div>
   </div>
   <pre class="term" aria-label="Example main screen"><span class="c">╔══════════════════════════════════════════════════╗
-║  MASTER SCRIPT v3.2.1 | Ubuntu 24.04 | server    ║
+║  MASTER SCRIPT v3.3.0 | Ubuntu 24.04 | server    ║
 ╚══════════════════════════════════════════════════╝</span>
    1) Jitsi Meet      <span class="g">✅</span> meet.example.com · 4 containers
    2) ownCloud        <span class="y">⚠ </span> cloud.example.com · cert 9 days
@@ -197,7 +197,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
     │       Step 3/4 Certificate · Step 4/4 install pinned release · privacy · 10000/udp · ✔ check
     │     installed: 1 Add user · 2 Delete user · 3 Change password · 4 List users
     │                5 Guests on/off · 6 Restart/Stop/Start/Status · 7 Upgrade
-    │                8 Logs · 9 Uninstall · 0 Back
+    │                8 Logs · 9 Uninstall · 10 Health check · 0 Back
     ├── 2) ownCloud
     │     not installed: 1) Install  0) Back
     │       Step 1/4 Questions: domain [cloud.&lt;domain&gt;] + DNS check · admin [admin]
@@ -207,7 +207,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
     │     installed: 1 Add user · 2 Delete user · 3 Reset password · 4 List users
     │                5 Reset admin password · 6 Apps &amp; Marketplace · 7 Upgrade · 8 Logs
     │                9 Uninstall · 10 Maintenance on/off · 11 occ command
-    │                12 Restart/Stop/Start/Status · 0 Back
+    │                12 Restart/Stop/Start/Status · 13 Health check · 0 Back
     ├── 3) OpenVPN   (no domain · no Docker · no web proxy)
     │     not installed: 1) Install  0) Back
     │       Step 1/3 Questions: protocol 1) UDP ★ 2) TCP · port [1194]
@@ -215,14 +215,14 @@ sudo bash master_script.sh --status         # status only</pre></div>
     │         first client [client1] · password-protect 2) No ★ → Summary
     │       Step 2/3 Prerequisites · Step 3/3 pinned installer · 1194/udp · first .ovpn · ✔
     │     installed: 1 Add client · 2 List · 3 Revoke · 4 Renew · 5 Restart/Status
-    │                8 Logs · 9 Uninstall · 0 Back
+    │                6 Health check · 8 Logs · 9 Uninstall · 0 Back
     ├── 4) WireGuard (no domain · no Docker · no web proxy)
     │     old wg-easy found: 1) Remove old wg-easy ★  0) Back
     │     not installed: 1) Install  0) Back
     │       Step 1/3 Questions: port [51820] · client DNS · address · first client → Summary
     │       Step 2/3 Prerequisites · Step 3/3 pinned installer · 51820/udp · QR + .conf · ✔
     │     installed: 1 Add client (QR) · 2 List · 3 Revoke · 4 Show QR · 5 Server status
-    │                6 Restart/Stop/Start · 8 Logs · 9 Uninstall · 0 Back
+    │                6 Restart/Stop/Start · 7 Health check · 8 Logs · 9 Uninstall · 0 Back
     ├── 5) Firewall &amp; SSH (optional, never blocks components)
     │     1 Secure the server (UFW on, SSH first · Docker/UFW fix ★ · fail2ban
     │       · SSH hardening ★ · automatic updates ★)
@@ -232,7 +232,8 @@ sudo bash master_script.sh --status         # status only</pre></div>
     │         4 Restrict a port to chosen IPs: 1 Add IP · 2 Remove IP · 3 Open to everyone
     │         5 Block an IP (all ports ★ / one port) · 6 Unblock · 7 Delete a rule
     │         8 Re-apply (keeps allow-lists and blocks) · 0 Back
-    │     4 SSH settings (port, key-only) · 5 Automatic security updates · 0 Back
+    │     4 SSH settings (port, key-only) · 5 Automatic security updates
+    │     6 Health check (firewall, SSH, fail2ban) · 0 Back
     ├── 6) fail2ban (installs itself if missing)
     │     1 Status · 2 Banned IPs · 3 Unban · 4 Ban · 5 Whitelist · 6 Remove from whitelist
     │     7 Ban settings · 8 Enable/disable a jail · 9 fail2ban log · 0 Back
@@ -259,7 +260,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
    <li><span class="n">✓</span><div><b>Summary:</b> every answer on one screen, passwords hidden, plus what will be installed. <b>1) Start the install ★ · 2) Change an answer · 0) Back</b> (nothing was installed or changed).</div></li>
    <li><span class="n">2</span><div><b>Prerequisites, automatic:</b> packages, Docker and the Nginx web proxy (80/443) when missing. VPNs: packages only.</div></li>
    <li><span class="n">3</span><div><b>Certificate</b> (Jitsi, ownCloud): its own Let's Encrypt certificate for its own domain.</div></li>
-   <li><span class="n">4</span><div><b>Install &amp; check:</b> pinned, tested version · firewall rules · privacy settings.<span class="gate">Gate: <b>✔ GATE PASSED</b>, or ✖ with the reason → <b>1) Retry ★ · 2) View log · 3) Keep and go back · 0) Roll back</b> (removes only what this install added).</span></div></li>
+   <li><span class="n">4</span><div><b>Install &amp; check:</b> pinned, tested version · firewall rules · privacy settings.<br><b>Health check</b>: containers/services, local port, web proxy, certificate, website and firewall. A failure is fixed automatically where possible (folder ownership, restarts, proxy repair, firewall rules) and checked again; if it still fails you see the failed check, the <b>exact error lines</b> from the log (secrets masked) and what they mean.<span class="gate">Gate: <b>✔ GATE PASSED</b>, or ✖ with the reason → <b>1) Retry ★ · 2) View log · 3) Keep and go back · 0) Roll back</b> (removes only what this install added).</span></div></li>
   </ol>
  </div>
 </section>
@@ -411,6 +412,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
     <tr><td>Reboot or killed process mid-install</td><td>The lock is released automatically. On the next start apt is repaired, then you're offered 1) Resume ★ / 2) Roll back / 0) Decide later.</td></tr>
     <tr><td>An install step fails</td><td>1) Retry ★ · 2) View log · 3) Keep and go back · 0) Roll back what it added</td></tr>
     <tr><td>Docker Hub rate-limits downloads</td><td>Image pulls retry automatically with back-off</td></tr>
+    <tr><td>An install finishes but something is wrong</td><td>The health check fixes what it can and checks again; otherwise it shows the failed check and the exact error lines</td></tr>
     <tr><td>A component stops later</td><td>Self-healing restarts it and leaves a local alert</td></tr>
     <tr><td>Upstream changes</td><td>Installs use pinned, tested versions; upgrades happen only when you choose</td></tr>
    </tbody>
@@ -462,6 +464,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
    <tbody>
     <tr><td>Code quality</td><td class="pass">Passed</td><td>shellcheck at every level and bash -n: no findings</td></tr>
     <tr><td>Helpers</td><td class="pass">51 / 51</td><td>Numbers + Enter = 0, 0 = back, answers file never executed, secrets not logged, firewall ownership, privacy checks</td></tr>
+    <tr><td>Health check &amp; Jitsi 11509 (v3.3.0)</td><td class="pass">30 / 30</td><td>Every folder the stable-11509-2 release mounts is created and owned by its container user (uid 1000); new prosody user commands; real containers reproducing the 502 crash loop are healed automatically; an unfixable error shows the container's own FATAL line with secrets masked; OpenVPN service failure shows its journal error</td></tr>
     <tr><td>Web proxy repair (v3.2.1)</td><td class="pass">17 / 17</td><td>Reproduced the Ubuntu 26.04 "server_tokens is duplicate" failure and a site with a deleted certificate: both healed; port 80 checked before Let's Encrypt; unfixable config shows the real error and never asks Let's Encrypt</td></tr>
     <tr><td>Questions first (v3.2.0)</td><td class="pass">15 / 15</td><td>All four components ask everything first; summary lists every answer, passwords hidden; Back installs and saves nothing; Change an answer; answers file prints the summary and starts</td></tr>
     <tr><td>Jitsi live (v3.2.0)</td><td class="pass">8 / 8</td><td>Real containers through the script: web answers over HTTPS within seconds (IPv6 crash loop and false wait-timeout fixed), host user created, guests on, peer-to-peer and third-party requests off, password not logged, clean uninstall</td></tr>
@@ -476,7 +479,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
  </div>
 </section>
 
-<footer class="band"><div class="in">User guide for master_script.sh v3.2.1</div></footer>
+<footer class="band"><div class="in">User guide for master_script.sh v3.3.0</div></footer>
 
 <script>
 {
