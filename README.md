@@ -6,7 +6,7 @@ backed up and easy to run from simple numbered menus.**
 
 | Component | What you get | Needs a domain? | Firewall ports it adds |
 |---|---|---|---|
-| **Jitsi Meet** | Video meetings. Hosts log in; guests join with the link. Lobby and pre-join page on. | yes (e.g. `meet.`) | 80/443 (shared) · 10000/udp |
+| **Jitsi Meet** | Video meetings. Hosts log in; guests join with the link and **wait in the lobby until a host admits them**. Pre-join page on. | yes (e.g. `meet.`) | 80/443 (shared) · 10000/udp |
 | **ownCloud 10** | Files & sharing with MariaDB + Redis, Marketplace, optional two-factor login. | yes (e.g. `cloud.`) | 80/443 (shared) |
 | **OpenVPN** | VPN with `.ovpn` client profiles (angristan/openvpn-install). | **no** | 1194/udp (or your choice) |
 | **WireGuard** | Fast VPN with QR codes for phones (angristan/wireguard-install). | **no** | 51820/udp (or your choice) |
@@ -67,7 +67,7 @@ questions, using an answers file. That's optional; see *Answers file* below.
 
 ```
 ╔══════════════════════════════════════════════════════════════╗
-║  MASTER SCRIPT v3.3.0 | Ubuntu 24.04 | server                ║
+║  MASTER SCRIPT v3.3.1 | Ubuntu 24.04 | server                ║
 ╚══════════════════════════════════════════════════════════════╝
    1) Jitsi Meet      ✅ meet.example.com · 4 containers
    2) ownCloud        ⚠  cloud.example.com · certificate expires in 9 days
@@ -95,7 +95,7 @@ Nothing is installed or changed until you confirm the summary.
 
 | Step | Jitsi / ownCloud | OpenVPN / WireGuard |
 |---|---|---|
-| 1 · Questions | Public IP (first time) · **domain + DNS check right away** (`1) Check again ★ · 2) Continue anyway · 0) Back`) · e-mail (first time, `test@test.com` suggested) · port / admin user / password · guests or 2FA / upload size | Public IP (first time) · protocol / port · client DNS · address clients connect to · first client · profile password |
+| 1 · Questions | Public IP (first time) · **domain + DNS check right away** (`1) Check again ★ · 2) Continue anyway · 0) Back`) · e-mail (first time, `test@test.com` suggested) · admin user / password · guests or 2FA / upload size (Jitsi media port is automatic: 10000/udp, or the next free one) | Public IP (first time) · protocol / port · client DNS · address clients connect to · first client · profile password |
 | Summary | Every answer (passwords hidden) → `1) Start the install ★ · 2) Change an answer · 0) Back` | same |
 | 2 · Prerequisites | packages, Docker, web proxy (80/443), installed automatically | packages only |
 | 3 · Certificate | its own Let's Encrypt certificate | not needed |
@@ -104,10 +104,11 @@ Nothing is installed or changed until you confirm the summary.
 ```
  Summary — Jitsi Meet
     Domain                       meet.example.com  (✔ points to 203.0.113.10)
-    Media port                   10000/udp
+    Media port                   10000/udp (automatic)
     Host user (starts meetings)  admin
     Host password                •••••••• (set)
     Guests join with the link    yes
+    Guests wait in the lobby     yes — a host admits each guest
     Will install                 Docker, web proxy (80/443), certificate, Jitsi (stable-11509-2)
 
     1) Start the install ★
@@ -117,6 +118,14 @@ Nothing is installed or changed until you confirm the summary.
 
 Passwords can be typed (asked twice) or generated. A generated password is **shown once and
 never stored**.
+
+### Jitsi: guests wait in the lobby
+
+With guests on, the lobby switches itself on as soon as a host joins a meeting. Every guest then
+waits until a host clicks **Admit**. If the host leaves, guests already inside stay; new guests
+wait until a host logs in again. No guest is ever made a host. Another logged-in host who joins
+after the first one also waits briefly in the lobby until admitted.
+Switch it in **Jitsi › 5) Guests & lobby** (applies to new meetings).
 
 ### Health check after every install
 
@@ -277,9 +286,10 @@ COMPONENTS="jitsi wireguard"
 SECURE=yes
 LE_EMAIL=test@test.com
 JITSI_DOMAIN=meet.example.com
-JITSI_PORT=10000
+JITSI_PORT=10000          # optional: never asked, 10000/udp or the next free port
 JITSI_ADMIN=admin
 JITSI_GUESTS=yes
+JITSI_LOBBY=yes           # optional: guests wait until a host admits them (default)
 WIREGUARD_PORT=51820
 WIREGUARD_DNS=cloudflare
 WIREGUARD_CLIENT=phone

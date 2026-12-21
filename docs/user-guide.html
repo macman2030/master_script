@@ -73,7 +73,7 @@ footer{font-size:14px;color:var(--mute)}
  <div class="in">
   <h1>Master script: a private communication server, guided by numbers</h1>
   <p>One file, <code>master_script.sh</code>, turns a fresh Ubuntu Server 24.04 or 26.04 into video meetings (Jitsi), file sharing (ownCloud) and two VPNs (OpenVPN, WireGuard). It's secured with a firewall and fail2ban, backed up with encryption only you can open, and run from simple numbered menus where Enter always means Back.</p>
-  <p class="note">master_script.sh v3.3.0 · Ubuntu Server 24.04 / 26.04</p>
+  <p class="note">master_script.sh v3.3.1 · Ubuntu Server 24.04 / 26.04</p>
   <ol class="pipe">
    <li><b>Jitsi Meet</b><span>meetings · own certificate</span></li>
    <li><b>ownCloud</b><span>files · own certificate</span></li>
@@ -152,7 +152,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
    </div>
   </div>
   <pre class="term" aria-label="Example main screen"><span class="c">╔══════════════════════════════════════════════════╗
-║  MASTER SCRIPT v3.3.0 | Ubuntu 24.04 | server    ║
+║  MASTER SCRIPT v3.3.1 | Ubuntu 24.04 | server    ║
 ╚══════════════════════════════════════════════════╝</span>
    1) Jitsi Meet      <span class="g">✅</span> meet.example.com · 4 containers
    2) ownCloud        <span class="y">⚠ </span> cloud.example.com · cert 9 days
@@ -191,12 +191,14 @@ sudo bash master_script.sh --status         # status only</pre></div>
     │     not installed: 1) Install  0) Back
     │       Step 1/4 Questions: public IP (first time) · domain [meet.&lt;domain&gt;] + DNS check
     │                (1 Check again ★ 2 Continue 0 Back) · e-mail (first time) [test@test.com]
-    │                · media port [10000] · host user [admin] · password · guests 1) Yes ★
+    │                · host user [admin] · password · guests 1) Yes ★
+    │                (media port automatic: 10000/udp or next free · lobby on with guests)
     │       Summary: 1) Start ★  2) Change an answer  0) Back (nothing installed)
     │       Step 2/4 Prerequisites (Docker + web proxy, automatic)
     │       Step 3/4 Certificate · Step 4/4 install pinned release · privacy · 10000/udp · ✔ check
     │     installed: 1 Add user · 2 Delete user · 3 Change password · 4 List users
-    │                5 Guests on/off · 6 Restart/Stop/Start/Status · 7 Upgrade
+    │                5 Guests &amp; lobby (guests on/off · lobby always on/off ★)
+    │                6 Restart/Stop/Start/Status · 7 Upgrade
     │                8 Logs · 9 Uninstall · 10 Health check · 0 Back
     ├── 2) ownCloud
     │     not installed: 1) Install  0) Back
@@ -269,7 +271,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
  <div class="in">
   <h2>Four components, each with its own menu</h2>
   <div class="cards">
-   <div class="card"><h3>Jitsi Meet</h3><ul><li>Hosts log in; guests join with the link (switchable)</li><li>Lobby and pre-join page on</li><li>No Gravatar or external requests, no public STUN, no peer-to-peer</li><li>Users: add, delete, change password, list</li><li>Upgrade to newer releases with a backup first</li></ul></div>
+   <div class="card"><h3>Jitsi Meet</h3><ul><li>Hosts log in; guests join with the link (switchable)</li><li><b>Guests wait in the lobby</b> until a host admits them (on as soon as a host joins; no guest is ever made a host)</li><li>Pre-join page on</li><li>Media port picked automatically (10000/udp, or the next free one)</li><li>No Gravatar or external requests, no public STUN, no peer-to-peer</li><li>Users: add, delete, change password, list</li><li>Upgrade to newer releases with a backup first</li></ul></div>
    <div class="card"><h3>ownCloud 10</h3><ul><li>MariaDB + Redis, never published on the host</li><li>Marketplace on; two-factor login (TOTP) ★</li><li>Brute-force protection plus a fail2ban jail for failed logins</li><li>Users, apps, maintenance mode, occ shell</li><li>Update checker off (no phone-home)</li></ul></div>
    <div class="card"><h3>OpenVPN</h3><ul><li>angristan/openvpn-install, pinned commit</li><li>No domain, no Docker, no web proxy</li><li>Clients: add (.ovpn, optional password), list, revoke, renew</li><li>Profiles in <code>/root/ovpn-clients/</code></li></ul></div>
    <div class="card"><h3>WireGuard</h3><ul><li>angristan/wireguard-install, pinned commit</li><li>No domain, no web UI, no Docker</li><li>Clients: add with a <b>QR code</b> on screen, list, revoke, show QR again</li><li>Configs in <code>/root/wg-clients/</code></li><li>Replaces the old wg-easy (one-step removal)</li></ul></div>
@@ -464,6 +466,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
    <tbody>
     <tr><td>Code quality</td><td class="pass">Passed</td><td>shellcheck at every level and bash -n: no findings</td></tr>
     <tr><td>Helpers</td><td class="pass">51 / 51</td><td>Numbers + Enter = 0, 0 = back, answers file never executed, secrets not logged, firewall ownership, privacy checks</td></tr>
+    <tr><td>Lobby &amp; automatic port (v3.3.1)</td><td class="pass">15 / 15 live · 21 / 21</td><td>Real prosody: a host joining switches the lobby on, the server's own account alone does not; module loads without error; health check lists the lobby; media port never asked, next free port when 10000 is taken, answers file still wins; automatic answers not offered under "Change an answer"</td></tr>
     <tr><td>Health check &amp; Jitsi 11509 (v3.3.0)</td><td class="pass">30 / 30</td><td>Every folder the stable-11509-2 release mounts is created and owned by its container user (uid 1000); new prosody user commands; real containers reproducing the 502 crash loop are healed automatically; an unfixable error shows the container's own FATAL line with secrets masked; OpenVPN service failure shows its journal error</td></tr>
     <tr><td>Web proxy repair (v3.2.1)</td><td class="pass">17 / 17</td><td>Reproduced the Ubuntu 26.04 "server_tokens is duplicate" failure and a site with a deleted certificate: both healed; port 80 checked before Let's Encrypt; unfixable config shows the real error and never asks Let's Encrypt</td></tr>
     <tr><td>Questions first (v3.2.0)</td><td class="pass">15 / 15</td><td>All four components ask everything first; summary lists every answer, passwords hidden; Back installs and saves nothing; Change an answer; answers file prints the summary and starts</td></tr>
@@ -479,7 +482,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
  </div>
 </section>
 
-<footer class="band"><div class="in">User guide for master_script.sh v3.3.0</div></footer>
+<footer class="band"><div class="in">User guide for master_script.sh v3.3.1</div></footer>
 
 <script>
 {
