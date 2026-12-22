@@ -67,7 +67,7 @@ questions, using an answers file. That's optional; see *Answers file* below.
 
 ```
 ╔══════════════════════════════════════════════════════════════╗
-║  MASTER SCRIPT v3.3.1 | Ubuntu 24.04 | server                ║
+║  MASTER SCRIPT v3.3.2 | Ubuntu 24.04 | server                ║
 ╚══════════════════════════════════════════════════════════════╝
    1) Jitsi Meet      ✅ meet.example.com · 4 containers
    2) ownCloud        ⚠  cloud.example.com · certificate expires in 9 days
@@ -126,6 +126,13 @@ waits until a host clicks **Admit**. If the host leaves, guests already inside s
 wait until a host logs in again. No guest is ever made a host. Another logged-in host who joins
 after the first one also waits briefly in the lobby until admitted.
 Switch it in **Jitsi › 5) Guests & lobby** (applies to new meetings).
+
+### Jitsi and ownCloud on the same server
+
+Jitsi's video bridge has a small internal API that Jitsi publishes on `127.0.0.1:8080` by
+default — the port ownCloud uses. The script puts that API on `127.0.0.1:8090` (or the next free
+port) instead. A Jitsi installed by an older version is moved automatically when you install
+ownCloud, and Jitsi's health check (**Internal ports**) moves it too. Only the bridge restarts.
 
 ### Health check after every install
 
