@@ -14,7 +14,7 @@
 #               bash master_script.sh --help
 # =============================================================================
 
-MS_VERSION="3.3.1"
+MS_VERSION="3.3.2"
 
 # ---- paths (overridable for testing) ----------------------------------------
 MS_ETC="${MS_ETC:-/etc/master_script}"
@@ -1448,6 +1448,28 @@ jitsi_fetch_release() {  # jitsi_fetch_release tag destdir (tarball, falls back 
   fi
   rm -rf "$tmp"
 }
+# ---- Jitsi video bridge API: docker-jitsi-meet publishes it on 127.0.0.1:8080 by default,
+#      the same port ownCloud uses. The script moves it to 8090 (or the next free port). ----
+jitsi_colibri_port() { local p; p="$(get_env "$MS_OPT/jitsi/.env" JVB_COLIBRI_PORT 2>/dev/null)"; echo "${p:-8080}"; }
+jitsi_pick_colibri() {
+  local p=8090 o
+  while (( p < 8190 )); do
+    o="$(port_owner "$p" tcp)"
+    if [[ "$o" == jitsi ]] || { [[ -z "$o" ]] && ! port_busy "$p" tcp; }; then echo "$p"; return; fi
+    p=$((p+1))
+  done
+  echo 8090
+}
+jitsi_ports_claim() { local u; u="$(state_get JITSI_JVB_PORT)"; port_claim jitsi "${u:-10000}/udp 8000/tcp $(jitsi_colibri_port)/tcp"; }
+jitsi_move_colibri() {   # existing installs: move the bridge API off 8080; restarts only the bridge
+  [[ -f "$MS_OPT/jitsi/.env" ]] || return 0
+  [[ "$(jitsi_colibri_port)" == 8080 ]] || return 0
+  local p; p="$(jitsi_pick_colibri)"
+  set_env "$MS_OPT/jitsi/.env" JVB_COLIBRI_PORT "$p"
+  run "Moving Jitsi's internal bridge port 127.0.0.1:8080 → $p (8080 is ownCloud's)" compose jitsi up -d jvb || return 1
+  jitsi_ports_claim
+}
+
 # ---- lobby always on: our own prosody module (no guest is ever promoted to moderator) ----
 JITSI_LOBBY_MOD="ms_lobby_always"
 jitsi_lobby_file() { echo "$MS_OPT/jitsi/cfg/prosody/prosody-plugins-custom/mod_$JITSI_LOBBY_MOD.lua"; }
@@ -1498,6 +1520,8 @@ stage_jitsi() {
   steps_begin jitsi 4
   step 2 "Prerequisites"; prereqs_web || { gate_fail jitsi "A required part could not be installed (see above)."; return 1; }
   check_port_free jitsi 8000 tcp || { gate_fail jitsi "Internal port 127.0.0.1:8000 is taken."; return 1; }
+  local colibri; colibri="$(jitsi_pick_colibri)"
+  check_port_free jitsi "$colibri" tcp || { gate_fail jitsi "Internal port 127.0.0.1:$colibri is taken."; return 1; }
   check_port_free jitsi "$Q_PORT" udp || { gate_fail jitsi "Port $Q_PORT/udp became busy."; return 1; }
   step 3 "Certificate"; ensure_cert "$Q_DOMAIN" "$Q_DNS_FORCE" || { gate_fail jitsi "No certificate for $Q_DOMAIN."; return 1; }
 
@@ -1517,6 +1541,7 @@ stage_jitsi() {
   set_env "$env" PUBLIC_URL "https://$Q_DOMAIN"
   set_env "$env" JVB_ADVERTISE_IPS "$(public_ip)"
   set_env "$env" JVB_PORT "$Q_PORT"
+  set_env "$env" JVB_COLIBRI_PORT "$colibri"
   set_env "$env" ENABLE_LETSENCRYPT 0
   set_env "$env" ENABLE_HTTP_REDIRECT 0
   set_env "$env" ENABLE_AUTH 1
@@ -1531,7 +1556,7 @@ stage_jitsi() {
 
   run "Pulling Jitsi images (a few minutes)" retry 3 compose jitsi pull || { gate_fail jitsi "Image pull failed."; return 1; }
   run "Starting Jitsi" compose jitsi up -d || { gate_fail jitsi "docker compose up failed."; return 1; }
-  port_claim jitsi "$Q_PORT/udp 8000/tcp"; state_set JITSI_JVB_PORT "$Q_PORT"
+  state_set JITSI_JVB_PORT "$Q_PORT"; jitsi_ports_claim
   ufw_open jitsi "$Q_PORT" udp
   [[ "$(state_get DOCKER_UFW_FIX)" == "1" ]] && ufw_route_open jitsi "$Q_PORT" udp
   nginx_site jitsi "$Q_DOMAIN" 8000 16m || { gate_fail jitsi "Nginx site failed."; return 1; }
@@ -1644,6 +1669,7 @@ stage_owncloud() {
 
   steps_begin owncloud 4
   step 2 "Prerequisites"; prereqs_web || { gate_fail owncloud "A required part could not be installed (see above)."; return 1; }
+  if app_installed jitsi; then jitsi_move_colibri || { gate_fail owncloud "Could not move Jitsi's bridge off port 8080 (see above)."; return 1; }; fi
   check_port_free owncloud 8080 tcp || { gate_fail owncloud "Internal port 127.0.0.1:8080 is taken."; return 1; }
   step 3 "Certificate"; ensure_cert "$Q_DOMAIN" "$Q_DNS_FORCE" || { gate_fail owncloud "No certificate for $Q_DOMAIN."; return 1; }
 
@@ -2019,7 +2045,7 @@ restore_component() {   # restore_component comp file
       d="$(state_get DOMAIN_jitsi)"; port="$(state_get JITSI_JVB_PORT)"; port="${port:-10000}"
       ensure_cert "$d" || true
       run "Starting Jitsi" compose jitsi up -d
-      port_claim jitsi "$port/udp 8000/tcp"; ufw_has jitsi || ufw_open jitsi "$port" udp
+      jitsi_move_colibri; jitsi_ports_claim; ufw_has jitsi || ufw_open jitsi "$port" udp
       [[ "$(state_get DOCKER_UFW_FIX)" == 1 ]] && ufw_route_open jitsi "$port" udp
       nginx_site jitsi "$d" 8000 16m
       wait_until 120 "Waiting for Jitsi" https_ok "$d" || true ;;
@@ -2189,6 +2215,11 @@ hc_lobby() {   # only when the lobby is switched on: module file present and loa
   fi
   HC_DETAIL="always on — a host admits each guest"
 }
+hc_jitsi_ports() {
+  local p; p="$(jitsi_colibri_port)"
+  [[ "$p" == 8080 ]] && { HC_DETAIL="bridge API on 127.0.0.1:8080 (reserved for ownCloud)"; return 1; }
+  HC_DETAIL="web 8000 · bridge API $p"
+}
 hc_fw()      { ufw_has "$1" && { HC_DETAIL="rules present (ms:$1)"; return 0; }; HC_DETAIL="firewall rule missing"; return 1; }
 hc_service() { local st; systemctl is-active --quiet "$1" && { HC_DETAIL="$1 active"; return 0; }; st="$(systemctl is-active "$1" 2>/dev/null)"; HC_DETAIL="$1 is ${st:-down}"; return 1; }
 hc_port()    { port_busy "$1" "$2" && { HC_DETAIL="$1/$2 listening"; return 0; }; HC_DETAIL="nothing listens on $1/$2"; return 1; }
@@ -2204,6 +2235,7 @@ hc_checks() {   # hc_checks comp → 0 when every check passes
       _hc "Docker"            hc_docker
       _hc "Containers"        hc_containers jitsi 4
       _hc "Jitsi web (local)" hc_local_port 8000
+      _hc "Internal ports"    hc_jitsi_ports
       _hc "Web proxy"         hc_proxy
       _hc "Certificate"       hc_cert "$d"
       _hc "Website"           hc_https "$d" /
@@ -2243,6 +2275,7 @@ health_fix() {   # known fixes, each only when its check failed; then wait for r
   case "$c" in
     jitsi|owncloud)
       docker_ok || run "Starting Docker" systemctl restart docker
+      [[ "$c" == jitsi ]] && jitsi_move_colibri
       if [[ "$c" == jitsi ]] && jitsi_new_layout \
          && [[ "$(stat -c %u "$MS_OPT/jitsi/cfg/storage/prosody" 2>/dev/null)" != "$JITSI_UID" || "$(stat -c %u "$MS_OPT/jitsi/cfg/storage/web" 2>/dev/null)" != "$JITSI_UID" ]]; then
         run "Fixing Jitsi folder permissions (containers run as uid $JITSI_UID)" jitsi_prepare_dirs
@@ -2873,6 +2906,7 @@ jitsi_upgrade() {
   ( shopt -s dotglob; for f in "$tmp"/*; do b="$(basename "$f")"; [[ "$b" == ".env" || "$b" == "cfg" ]] && continue; rm -rf "${dir:?}/$b"; cp -a "$f" "$dir/"; done )
   rm -rf "$tmp"; echo "$new" >"$dir/.ms-release"
   jitsi_prepare_dirs
+  jitsi_move_colibri
   run "Pulling new images" retry 3 compose jitsi pull && run "Restarting Jitsi" compose jitsi up -d
   if verify_jitsi; then ok "Jitsi upgraded to $new."; else warn "Jitsi did not come back: $VERIFY_MSG — restore from Backups if needed."; fi
 }
