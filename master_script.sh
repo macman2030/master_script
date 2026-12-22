@@ -14,7 +14,7 @@
 #               bash master_script.sh --help
 # =============================================================================
 
-MS_VERSION="3.3.2"
+MS_VERSION="3.3.3"
 
 # ---- paths (overridable for testing) ----------------------------------------
 MS_ETC="${MS_ETC:-/etc/master_script}"
@@ -73,16 +73,46 @@ pause()  { [[ -n "${MS_UNATTENDED:-}" ]] && return 0; echo; read -r -p "  Press 
 # run "description" cmd args…  → command output goes to the log, the command line
 # itself is NEVER logged (it may contain passwords); prints ✔ or ✖
 run() {
-  local desc="$1"; shift
+  local desc="$1" out rc; shift
   printf '  %s…%s %s' "$C_D" "$C_0" "$desc"
   log "RUN   $desc"
-  if "$@" >>"$MS_LOG" 2>&1; then
+  out="$(mktemp 2>/dev/null || echo "/tmp/ms-run.$$")"
+  if "$@" >"$out" 2>&1; then
+    cat "$out" >>"$MS_LOG" 2>/dev/null; rm -f "$out"
     printf '\r  %s✔%s %s\n' "$C_G" "$C_0" "$desc"; return 0
   else
-    local rc=$?
-    printf '\r  %s✖%s %s %s(exit %s, see log)%s\n' "$C_R" "$C_0" "$desc" "$C_D" "$rc" "$C_0"
+    rc=$?
+    cat "$out" >>"$MS_LOG" 2>/dev/null
+    printf '\r  %s✖%s %s %s(exit %s)%s\n' "$C_R" "$C_0" "$desc" "$C_D" "$rc" "$C_0"
+    run_show_error "$out"; rm -f "$out"
     log "FAIL  $desc (exit $rc)"; return "$rc"
   fi
+}
+# run_show_error file → the exact error lines of a failed step (secrets masked) + what they mean
+run_show_error() {
+  local lines meaning
+  lines="$(err_lines <"$1" | tail -n 6)"
+  [[ -z "$lines" ]] && lines="$(err_mask <"$1" | grep -v '^[[:space:]]*$' | tail -n 4)"
+  [[ -n "$lines" ]] && printf '%s\n' "$lines" | cut -c1-200 | sed "s/^/      ${C_Y}│${C_0} /"
+  if meaning="$(err_explain "$lines")"; then printf '      %sWhat it means:%s %s\n' "$C_C" "$C_0" "$meaning"; fi
+  return 0
+}
+err_mask() { sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g; s/((pass(word)?|secret|token|key)[a-z_]*[=:][[:space:]]*)[^[:space:],;]+/\1•••/Ig'; }
+err_lines() {
+  err_mask | grep -iE '^E: |^Err:|^W: .*(fail|lock)|failure|fatal|error|emerg|crit|denied|not writable|failed|panic|exception|cannot|unable|refused|no space|not found|permission|could not' \
+    | grep -viE 'error_log|errorlog|loglevel|log_level' | awk '!seen[$0]++' || true
+}
+err_explain() {   # plain-language meaning of well-known errors (apt first)
+  case "$1" in
+    *"Could not get lock"*|*"Unable to acquire the dpkg frontend lock"*|*"is another process using it"*)
+      echo "Another program is installing packages (on a new server: Ubuntu's automatic updates). Wait a few minutes, then Retry." ;;
+    *"dpkg was interrupted"*) echo "An earlier package installation was interrupted. Retry repairs it first." ;;
+    *"Unable to locate package"*|*"has no installation candidate"*) echo "A package is not available from this server's package sources (Ubuntu release or sources list)." ;;
+    *"Temporary failure resolving"*|*"Could not resolve"*|*"Failed to fetch"*|*"Connection timed out"*) echo "The server cannot reach the Ubuntu package mirrors (network or DNS)." ;;
+    *"Unmet dependencies"*|*"held broken packages"*) echo "Installed packages conflict. Run: sudo apt-get -f install, then Retry." ;;
+    *"No space left"*|*"no space left"*) echo "The disk is full: Tools › Clean up disk." ;;
+    *) declare -F hc_explain >/dev/null && hc_explain "$1" ;;
+  esac
 }
 
 # ---- answers file (--config) ------------------------------------------------
@@ -324,8 +354,31 @@ retry() {
   done
 }
 
+# ---- apt: wait for the package lock (Ubuntu's automatic updates) instead of failing at once ----
+APT_LOCK_WAIT="${APT_LOCK_WAIT:-900}"
+apt_busy() { pgrep -x 'apt|apt-get|dpkg|unattended-upgr|apt.systemd.dai' >/dev/null 2>&1; }
+apt_ready() {   # visible wait, before the first package step
+  local t=0
+  apt_busy || return 0
+  log "WAIT  package lock held (automatic updates)"
+  while apt_busy && (( t < APT_LOCK_WAIT )); do
+    printf '\r  %s…%s Waiting for Ubuntu'"'"'s automatic updates to finish (%dm %02ds)  ' "$C_D" "$C_0" $((t/60)) $((t%60))
+    sleep 5; t=$((t+5))
+  done
+  if apt_busy; then printf '\r  %s⚠%s  Automatic updates still running after %d min — continuing (apt waits for the lock)\n' "$C_Y" "$C_0" $((t/60))
+  else printf '\r  %s✔%s Automatic updates finished (%dm %02ds)                     \n' "$C_G" "$C_0" $((t/60)) $((t%60)); fi
+}
+apt_update() { apt-get -o DPkg::Lock::Timeout="$APT_LOCK_WAIT" update -q; }
 apt_install() {
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -q -o Dpkg::Options::=--force-confold "$@"
+  local o rc; o="$(mktemp 2>/dev/null || echo "/tmp/ms-apt.$$")"
+  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout="$APT_LOCK_WAIT" install -y -q -o Dpkg::Options::=--force-confold "$@" >"$o" 2>&1; rc=$?
+  cat "$o"
+  if (( rc != 0 )) && grep -q "dpkg was interrupted" "$o"; then
+    echo "== repairing the interrupted dpkg run, then retrying once"
+    DEBIAN_FRONTEND=noninteractive dpkg --configure -a
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout="$APT_LOCK_WAIT" install -y -q -o Dpkg::Options::=--force-confold "$@"; rc=$?
+  fi
+  rm -f "$o"; return "$rc"
 }
 
 # alert "text" → local alert (dashboard + SSH login message); nothing leaves the server
@@ -340,8 +393,9 @@ MS_SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]:-$0}" 2>/dev/null || echo "$0")"
 # ensure_tmux → installs tmux quietly if missing (needed to survive disconnects)
 ensure_tmux() {
   command -v tmux >/dev/null 2>&1 && return 0
+  if apt_busy; then warn "Ubuntu's automatic updates are running: starting without tmux this time (disconnect protection returns on the next start)."; return 1; fi
   DEBIAN_FRONTEND=noninteractive apt-get install -y -q tmux >>"$MS_LOG" 2>&1 \
-    || { apt-get update -q >>"$MS_LOG" 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -q tmux >>"$MS_LOG" 2>&1; }
+    || { apt-get -o DPkg::Lock::Timeout=900 update -q >>"$MS_LOG" 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -q tmux >>"$MS_LOG" 2>&1; }
   command -v tmux >/dev/null 2>&1
 }
 
@@ -911,9 +965,10 @@ preflight() {
   mem=$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1024 ))
   (( mem < 3800 )) && warn "RAM ${mem} MB: Jitsi + ownCloud together need 4 GB+ (8 GB recommended)."
 
-  run "Refreshing package lists" apt-get update -q || { err "apt-get update failed (network or mirror problem)."; return 1; }
+  apt_ready
+  run "Refreshing package lists" apt_update || { err "Could not refresh the package lists (see the error above)."; return 1; }
   run "Installing basic tools" apt_install curl ca-certificates dnsutils iproute2 openssl jq git gnupg tar ufw tmux age qrencode \
-    || { err "Could not install basic tools."; return 1; }
+    || { err "Could not install basic tools (see the error above). Choose Retry once it is fixed."; return 1; }
 
   if [[ -z "$(state_get PUBLIC_IP)" ]]; then
     ip="$(local_ipv4)"
@@ -955,7 +1010,7 @@ Components: stable
 Architectures: $(dpkg --print-architecture)
 Signed-By: /etc/apt/keyrings/docker.asc
 EOF
-    run "Refreshing package lists" apt-get update -q || return 1
+    run "Refreshing package lists" apt_update || return 1
     run "Installing Docker Engine + Compose plugin" apt_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin || return 1
   fi
   if [[ ! -f /etc/docker/daemon.json ]]; then

@@ -67,7 +67,7 @@ questions, using an answers file. That's optional; see *Answers file* below.
 
 ```
 ╔══════════════════════════════════════════════════════════════╗
-║  MASTER SCRIPT v3.3.2 | Ubuntu 24.04 | server                ║
+║  MASTER SCRIPT v3.3.3 | Ubuntu 24.04 | server                ║
 ╚══════════════════════════════════════════════════════════════╝
    1) Jitsi Meet      ✅ meet.example.com · 4 containers
    2) ownCloud        ⚠  cloud.example.com · certificate expires in 9 days
@@ -126,6 +126,20 @@ waits until a host clicks **Admit**. If the host leaves, guests already inside s
 wait until a host logs in again. No guest is ever made a host. Another logged-in host who joins
 after the first one also waits briefly in the lobby until admitted.
 Switch it in **Jitsi › 5) Guests & lobby** (applies to new meetings).
+
+### New server: Ubuntu's automatic updates
+
+Right after the first boot, Ubuntu installs security updates in the background and locks the
+package system. The script waits for that ("Waiting for Ubuntu's automatic updates to finish",
+up to 15 minutes) instead of failing, and every package step waits for the lock too.
+If a step still fails, its exact error lines are shown on screen (secrets masked) with what
+they mean, for example:
+
+```
+  ✖ Installing basic tools (exit 100)
+      │ E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 1234 (unattended-upgr)
+      What it means: Another program is installing packages (on a new server: Ubuntu's automatic updates). Wait a few minutes, then Retry.
+```
 
 ### Jitsi and ownCloud on the same server
 
