@@ -73,7 +73,7 @@ footer{font-size:14px;color:var(--mute)}
  <div class="in">
   <h1>Master script: a private communication server, guided by numbers</h1>
   <p>One file, <code>master_script.sh</code>, turns a fresh Ubuntu Server 24.04 or 26.04 into video meetings (Jitsi), file sharing (ownCloud) and two VPNs (OpenVPN, WireGuard). It's secured with a firewall and fail2ban, backed up with encryption only you can open, and run from simple numbered menus where Enter always means Back.</p>
-  <p class="note">master_script.sh v3.3.2 · Ubuntu Server 24.04 / 26.04</p>
+  <p class="note">master_script.sh v3.3.3 · Ubuntu Server 24.04 / 26.04</p>
   <ol class="pipe">
    <li><b>Jitsi Meet</b><span>meetings · own certificate</span></li>
    <li><b>ownCloud</b><span>files · own certificate</span></li>
@@ -152,7 +152,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
    </div>
   </div>
   <pre class="term" aria-label="Example main screen"><span class="c">╔══════════════════════════════════════════════════╗
-║  MASTER SCRIPT v3.3.2 | Ubuntu 24.04 | server    ║
+║  MASTER SCRIPT v3.3.3 | Ubuntu 24.04 | server    ║
 ╚══════════════════════════════════════════════════╝</span>
    1) Jitsi Meet      <span class="g">✅</span> meet.example.com · 4 containers
    2) ownCloud        <span class="y">⚠ </span> cloud.example.com · cert 9 days
@@ -414,6 +414,8 @@ sudo bash master_script.sh --status         # status only</pre></div>
     <tr><td>Reboot or killed process mid-install</td><td>The lock is released automatically. On the next start apt is repaired, then you're offered 1) Resume ★ / 2) Roll back / 0) Decide later.</td></tr>
     <tr><td>An install step fails</td><td>1) Retry ★ · 2) View log · 3) Keep and go back · 0) Roll back what it added</td></tr>
     <tr><td>Docker Hub rate-limits downloads</td><td>Image pulls retry automatically with back-off</td></tr>
+    <tr><td>New server still installing its own updates</td><td>The script waits for Ubuntu's automatic updates to finish (up to 15 min, shown on screen) instead of failing</td></tr>
+    <tr><td>A step fails</td><td>Its exact error lines are shown on screen with what they mean, not just "see log"</td></tr>
     <tr><td>Jitsi and ownCloud both want port 8080</td><td>Jitsi's internal bridge API is moved to 8090 automatically (on install, ownCloud install, or health check); only the bridge restarts</td></tr>
     <tr><td>An install finishes but something is wrong</td><td>The health check fixes what it can and checks again; otherwise it shows the failed check and the exact error lines</td></tr>
     <tr><td>A component stops later</td><td>Self-healing restarts it and leaves a local alert</td></tr>
@@ -467,6 +469,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
    <tbody>
     <tr><td>Code quality</td><td class="pass">Passed</td><td>shellcheck at every level and bash -n: no findings</td></tr>
     <tr><td>Helpers</td><td class="pass">51 / 51</td><td>Numbers + Enter = 0, 0 = back, answers file never executed, secrets not logged, firewall ownership, privacy checks</td></tr>
+    <tr><td>Package lock &amp; exact errors (v3.3.3)</td><td class="pass">15 / 15</td><td>A real dpkg lock held for 20 s: the old way failed at once (exit 100), now the step waits and succeeds; visible "Waiting for Ubuntu's automatic updates" with a limit; interrupted dpkg repaired and retried once; failed steps show apt's exact error lines with their meaning (lock, missing package, network); secrets masked; full output still in the log</td></tr>
     <tr><td>Jitsi + ownCloud together (v3.3.2)</td><td class="pass">17 / 17</td><td>Jitsi's bridge API moved off 127.0.0.1:8080: an older Jitsi is moved when ownCloud installs (both healthy); a bridge that cannot start because ownCloud holds 8080 is repaired by the health check; a fresh Jitsi next to ownCloud uses 8090; next free port when 8090 is taken</td></tr>
     <tr><td>Lobby &amp; automatic port (v3.3.1)</td><td class="pass">15 / 15 live · 21 / 21</td><td>Real prosody: a host joining switches the lobby on, the server's own account alone does not; module loads without error; health check lists the lobby; media port never asked, next free port when 10000 is taken, answers file still wins; automatic answers not offered under "Change an answer"</td></tr>
     <tr><td>Health check &amp; Jitsi 11509 (v3.3.0)</td><td class="pass">30 / 30</td><td>Every folder the stable-11509-2 release mounts is created and owned by its container user (uid 1000); new prosody user commands; real containers reproducing the 502 crash loop are healed automatically; an unfixable error shows the container's own FATAL line with secrets masked; OpenVPN service failure shows its journal error</td></tr>
@@ -484,7 +487,7 @@ sudo bash master_script.sh --status         # status only</pre></div>
  </div>
 </section>
 
-<footer class="band"><div class="in">User guide for master_script.sh v3.3.2</div></footer>
+<footer class="band"><div class="in">User guide for master_script.sh v3.3.3</div></footer>
 
 <script>
 {
