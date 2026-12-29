@@ -67,7 +67,7 @@ questions, using an answers file. That's optional; see *Answers file* below.
 
 ```
 ╔══════════════════════════════════════════════════════════════╗
-║  MASTER SCRIPT v3.3.3 | Ubuntu 24.04 | server                ║
+║  MASTER SCRIPT v3.3.4 | Ubuntu 24.04 | server                ║
 ╚══════════════════════════════════════════════════════════════╝
    1) Jitsi Meet      ✅ meet.example.com · 4 containers
    2) ownCloud        ⚠  cloud.example.com · certificate expires in 9 days
@@ -246,7 +246,9 @@ component.
 ## Security & privacy
 
 - **fail2ban:** jails for SSH, repeat offenders, Nginx, and ownCloud failed logins. It has its
-  own menu: bans, unbans, whitelist, ban times, jail on/off.
+  own menu: bans, unbans, whitelist, ban times, jail on/off. **Unban** lists every banned IP
+  with its jails and ban time (your own address marked "← you"): pick a number, or Unban ALL,
+  then optionally whitelist it so it is never banned again.
 - **SSH:** a new port is opened before the old one closes. Key-only login is enabled only after
   you confirm a key login works in a second window.
 - **Docker/UFW leak fix:** containers can't open ports past the firewall.
