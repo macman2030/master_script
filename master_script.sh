@@ -14,7 +14,7 @@
 #               bash master_script.sh --help
 # =============================================================================
 
-MS_VERSION="3.3.3"
+MS_VERSION="3.3.4"
 
 # ---- paths (overridable for testing) ----------------------------------------
 MS_ETC="${MS_ETC:-/etc/master_script}"
@@ -2803,6 +2803,77 @@ header() {
   printf '%s║%s  %s%-60.60s%s%s║%s\n' "$C_B" "$C_0" "$C_BOLD$C_W" "$head" "$C_0" "$C_B" "$C_0"
   printf '%s╚══════════════════════════════════════════════════════════════╝%s\n' "$C_B" "$C_0"
 }
+# ---- banned IPs: one line per IP with every jail it is banned in ----
+f2b_banned() {   # → "ip jail1,jail2" lines, sorted
+  local j ip; local -A m=()
+  for j in $(f2b_jails); do
+    for ip in $(fail2ban-client status "$j" 2>/dev/null | sed -n 's/.*Banned IP list:[[:space:]]*//p'); do m[$ip]+="${m[$ip]:+,}$j"; done
+  done
+  for ip in "${!m[@]}"; do printf '%s %s\n' "$ip" "${m[$ip]}"; done | sort -V
+}
+f2b_ban_since() {   # f2b_ban_since ip jail → "HH:MM" (or date) the ban started, when fail2ban can tell
+  local t; t="$(fail2ban-client get "$2" banip --with-time 2>/dev/null | awk -v ip="$1" '$1==ip {print $2" "$3; exit}')"
+  [[ -z "$t" ]] && return 0
+  if [[ "${t%% *}" == "$(date +%F)" ]]; then echo "${t:11:5}"; else echo "${t:5:11}"; fi
+}
+my_ip() { echo "${SSH_CLIENT%% *}"; }
+f2b_banned_rows() {   # prints the numbered (or plain with "-") table; sets F2B_ROWS
+  local n=0 ip jails since me mark; me="$(my_ip)"
+  mapfile -t F2B_ROWS < <(f2b_banned)
+  for row in "${F2B_ROWS[@]}"; do
+    n=$((n+1)); ip="${row%% *}"; jails="${row#* }"; since="$(f2b_ban_since "$ip" "${jails%%,*}")"
+    mark=""; [[ -n "$me" && "$ip" == "$me" ]] && mark=" ${C_Y}← you${C_0}"
+    if [[ "${1:-}" == plain ]]; then printf '     %-18s %-28s %s%s\n' "$ip" "$jails" "${since:+banned $since}" "$mark"
+    else printf '    %2d) %-18s %-28s %s%s\n' "$n" "$ip" "$jails" "${since:+banned $since}" "$mark"; fi
+  done
+}
+f2b_banned_list() {
+  local rows; title "fail2ban › Banned IPs"
+  f2b_banned_rows plain >"${MS_TMP:-/tmp}/.ms-f2b.$$" ; rows=${#F2B_ROWS[@]}
+  if (( rows == 0 )); then ok "No IP is banned right now."; rm -f "${MS_TMP:-/tmp}/.ms-f2b.$$"; return; fi
+  printf '  %sBanned now: %d IP(s)%s\n     %-18s %-28s %s\n' "$C_BOLD" "$rows" "$C_0" "IP" "JAILS" "SINCE"
+  cat "${MS_TMP:-/tmp}/.ms-f2b.$$"; rm -f "${MS_TMP:-/tmp}/.ms-f2b.$$"
+  echo; info "To unban one: fail2ban › 3) Unban an IP"
+}
+f2b_whitelist_add() {   # f2b_whitelist_add ip → never banned again
+  local ips; ips="$(state_get F2B_IGNORE)"
+  state_set F2B_IGNORE "$(echo "$ips $1" | xargs -n1 | sort -u | xargs)"; f2b_write_ignore
+  run "Whitelisting $1 (reloading fail2ban)" f2b_reload
+}
+f2b_unban_one() {   # f2b_unban_one ip [jails]
+  run "Unbanning $1${2:+ from $2}" fail2ban-client unban "$1" || return 1
+  yn "" "Also whitelist $1 so it is never banned again?" no "only for addresses you trust" && f2b_whitelist_add "$1"
+  return 0
+}
+f2b_unban_menu() {
+  local c n ip
+  while true; do
+    title "fail2ban › Unban an IP"
+    f2b_banned_rows >"${MS_TMP:-/tmp}/.ms-f2b.$$"; n=${#F2B_ROWS[@]}
+    if (( n == 0 )); then
+      ok "No IP is banned right now."; echo
+      echo "    1) Type an IP anyway"; echo "    0) Back"; rm -f "${MS_TMP:-/tmp}/.ms-f2b.$$"
+      choose c 1; (( c == 0 )) && return
+      ask ip "" "IP to unban" || continue; valid_ipcidr "$ip" || { warn "Invalid IP."; pause; continue; }
+      f2b_unban_one "$ip"; pause; continue
+    fi
+    printf '  %sBanned now: %d IP(s)%s\n' "$C_BOLD" "$n" "$C_0"
+    cat "${MS_TMP:-/tmp}/.ms-f2b.$$"; rm -f "${MS_TMP:-/tmp}/.ms-f2b.$$"
+    printf '    %2d) Unban ALL %d\n' $((n+1)) "$n"
+    printf '    %2d) Type an IP that is not listed\n' $((n+2))
+    echo "     0) Back"
+    choose c $((n+2)) "Unban which"
+    if (( c == 0 )); then return
+    elif (( c <= n )); then ip="${F2B_ROWS[$((c-1))]}"; f2b_unban_one "${ip%% *}" "${ip#* }"; pause
+    elif (( c == n+1 )); then
+      yn "" "Unban all $n IP(s) from every jail?" no && run "Unbanning all $n IP(s)" fail2ban-client unban --all; pause
+    else
+      ask ip "" "IP to unban" || continue; valid_ipcidr "$ip" || { warn "Invalid IP."; pause; continue; }
+      f2b_unban_one "$ip"; pause
+    fi
+  done
+}
+
 f2b_summary() {
   if ! command -v fail2ban-client >/dev/null; then echo "${C_D}not installed (installs when you open it)${C_0}"
   elif ! fail2ban-client ping >/dev/null 2>&1; then echo "${C_Y}⚠ ${C_0}${C_D}installed, not running${C_0}"
@@ -3395,7 +3466,7 @@ menu_fail2ban() {
     cat <<'EOF'
     1) Status of all jails              6) Remove an IP from the whitelist
     2) Banned IPs per jail              7) Ban settings (ban time, find time, retries)
-    3) Unban an IP (all jails)          8) Enable / disable a jail
+    3) Unban an IP (pick from a list)   8) Enable / disable a jail
     4) Ban an IP manually               9) fail2ban log
     5) Whitelist an IP (never banned)
     0) Back
@@ -3403,13 +3474,13 @@ EOF
     choose c 9
     case "$c" in
       1) for j in $(f2b_jails); do printf '  %-18s banned now %-4s total %s\n' "$j" "$(fail2ban-client status "$j" | sed -n 's/.*Currently banned:[[:space:]]*//p')" "$(fail2ban-client status "$j" | sed -n 's/.*Total banned:[[:space:]]*//p')"; done; pause ;;
-      2) for j in $(f2b_jails); do printf '  %s%s%s: ' "$C_BOLD" "$j" "$C_0"; fail2ban-client status "$j" | sed -n 's/.*Banned IP list:[[:space:]]*//p'; done; pause ;;
-      3) ask ip "" "IP to unban" || continue; run "Unbanning $ip" fail2ban-client unban "$ip"; pause ;;
+      2) f2b_banned_list; pause ;;
+      3) f2b_unban_menu ;;
       4) ask ip "" "IP to ban" || continue; valid_ipcidr "$ip" || { warn "Invalid IP."; pause; continue; }
          mapfile -t jails < <(f2b_jails); PICK_ZERO="Back"; pick j "" "Ban in which jail?" "${jails[@]}"; (( j == 0 )) && continue
          run "Banning $ip" fail2ban-client set "${jails[$((j-1))]}" banip "$ip"; pause ;;
       5) ask ip "" "IP/CIDR to whitelist" "${SSH_CLIENT%% *}" || continue; valid_ipcidr "$ip" || { warn "Invalid IP."; pause; continue; }
-         ips="$(state_get F2B_IGNORE)"; state_set F2B_IGNORE "$(echo "$ips $ip" | xargs -n1 | sort -u | xargs)"; f2b_write_ignore; run "Reloading fail2ban" f2b_reload; pause ;;
+         f2b_whitelist_add "$ip"; pause ;;
       6) read -r -a jails <<<"$(state_get F2B_IGNORE)"; (( ${#jails[@]} == 0 )) && { info "Whitelist is empty."; pause; continue; }
          PICK_ZERO="Back"; pick j "" "Remove which IP?" "${jails[@]}"; (( j == 0 )) && continue
          unset "jails[$((j-1))]"; state_set F2B_IGNORE "${jails[*]}"; f2b_write_ignore; run "Reloading fail2ban" f2b_reload; pause ;;
