@@ -67,7 +67,7 @@ questions, using an answers file. That's optional; see *Answers file* below.
 
 ```
 ╔══════════════════════════════════════════════════════════════╗
-║  MASTER SCRIPT v3.3.4 | Ubuntu 24.04 | server                ║
+║  MASTER SCRIPT v3.3.5 | Ubuntu 24.04 | server                ║
 ╚══════════════════════════════════════════════════════════════╝
    1) Jitsi Meet      ✅ meet.example.com · 4 containers
    2) ownCloud        ⚠  cloud.example.com · certificate expires in 9 days
@@ -99,7 +99,7 @@ Nothing is installed or changed until you confirm the summary.
 | Summary | Every answer (passwords hidden) → `1) Start the install ★ · 2) Change an answer · 0) Back` | same |
 | 2 · Prerequisites | packages, Docker, web proxy (80/443), installed automatically | packages only |
 | 3 · Certificate | its own Let's Encrypt certificate | not needed |
-| 4 · Install & check | pinned version · firewall rules · **health check** | angristan installer · first client profile / QR code · **health check** |
+| 4 · Install & check | pinned version · firewall rules · **health check** | angristan installer · **health check** · then the first client's QR code, alone on a clean screen, until you press Enter |
 
 ```
  Summary — Jitsi Meet

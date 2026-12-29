@@ -14,7 +14,7 @@
 #               bash master_script.sh --help
 # =============================================================================
 
-MS_VERSION="3.3.4"
+MS_VERSION="3.3.5"
 
 # ---- paths (overridable for testing) ----------------------------------------
 MS_ETC="${MS_ETC:-/etc/master_script}"
@@ -1845,11 +1845,17 @@ verify_openvpn() {
 # =============================================================================
 WG_SCRIPT="$MS_OPT/wg/wireguard-install.sh"
 wgi() { bash "$WG_SCRIPT" --no-color --log "$MS_OPT/wg/wireguard-install.log" "$@"; }
+# wg_show_qr client → the QR alone on a clean screen, and nothing printed after it until Enter
+#   (output arriving while a phone is aiming at the code makes it unreadable)
 wg_show_qr() {
   local f="$MS_WG_CLIENTS/$1.conf"
   [[ -f "$f" ]] || { warn "No config file for $1."; return 1; }
-  echo "  Scan with the WireGuard app (or import ${C_W}$f${C_0}):"
-  qrencode -t ansiutf8 <"$f" 2>/dev/null || warn "qrencode is not installed."
+  command -v qrencode >/dev/null 2>&1 || { warn "qrencode is not installed: import $f instead."; return 1; }
+  [[ -t 1 && -z "${MS_UNATTENDED:-}" ]] && printf '\033[H\033[2J\033[3J'
+  printf '\n  %sWireGuard · %s%s — open the WireGuard app › + › Scan from QR code\n\n' "$C_BOLD" "$1" "$C_0"
+  qrencode -t ansiutf8 <"$f"
+  printf '  Or import the file: %s%s%s\n' "$C_W" "$f" "$C_0"
+  [[ -n "${MS_UNATTENDED:-}" ]] || read -r -p "  Press Enter when you have scanned it… " _ || true
 }
 remove_legacy_wg_easy() {
   title "Remove the old wg-easy"
@@ -1892,12 +1898,16 @@ stage_wireguard() {
   wg_add_client "$Q_CLIENT" || warn "Add the client later: WireGuard › 1) Add client"
   if health_check wireguard; then gate_pass wireguard; steps_end; show_fw_added wireguard
   else gate_fail wireguard "$HC_FAIL"; return 1; fi
+  # the QR comes last, once the server is checked and nothing else will print
+  if [[ -f "$MS_WG_CLIENTS/$Q_CLIENT.conf" ]]; then
+    [[ -n "${MS_UNATTENDED:-}" ]] || { echo; read -r -p "  Press Enter to show the QR code for $Q_CLIENT… " _ || true; }
+    wg_show_qr "$Q_CLIENT"
+  fi
 }
 wg_add_client() {
   local c="$1"
   if wgi client add "$c" --output "$MS_WG_CLIENTS/$c.conf" >>"$MS_LOG" 2>&1; then
     chmod 600 "$MS_WG_CLIENTS/$c.conf"; ok "Client $c: ${C_W}$MS_WG_CLIENTS/$c.conf${C_0}"
-    wg_show_qr "$c"
   else return 1; fi
 }
 wg_nic() { local n; n="$(sed -n 's/^SERVER_WG_NIC=//p' /etc/wireguard/params 2>/dev/null)"; echo "${n:-wg0}"; }
@@ -3170,10 +3180,10 @@ EOF
     case "$c" in
       1) ask u "" "Client name" "client$(( $(find "$MS_WG_CLIENTS" -name '*.conf' 2>/dev/null | wc -l) + 1 ))" || continue
          valid_user "$u" || { warn "Letters, digits, . _ - only."; pause; continue; }
-         wg_add_client "$u" || err "Could not add $u (see Logs › WireGuard)."; pause ;;
+         if wg_add_client "$u"; then pause; wg_show_qr "$u"; else err "Could not add $u (see Logs › WireGuard)."; pause; fi ;;
       2) wgi client list; pause ;;
       3) wgi client list; ask u "" "Client to revoke" || continue; confirm_name "$u" && { run "Revoking $u" wgi client revoke "$u" && rm -f "$MS_WG_CLIENTS/$u.conf"; }; pause ;;
-      4) ls -1 "$MS_WG_CLIENTS" 2>/dev/null | sed 's/\.conf$//; s/^/   • /'; ask u "" "Client name" || continue; wg_show_qr "$u"; pause ;;
+      4) ls -1 "$MS_WG_CLIENTS" 2>/dev/null | sed 's/\.conf$//; s/^/   • /'; ask u "" "Client name" || continue; wg_show_qr "$u" || pause ;;
       5) wgi server status; pause ;;
       6) service_menu wireguard; pause ;;
       7) health_menu_item wireguard; pause ;;
