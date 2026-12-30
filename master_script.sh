@@ -14,7 +14,7 @@
 #               bash master_script.sh --help
 # =============================================================================
 
-MS_VERSION="3.3.5"
+MS_VERSION="3.3.6"
 
 # ---- paths (overridable for testing) ----------------------------------------
 MS_ETC="${MS_ETC:-/etc/master_script}"
@@ -111,6 +111,7 @@ err_explain() {   # plain-language meaning of well-known errors (apt first)
     *"Temporary failure resolving"*|*"Could not resolve"*|*"Failed to fetch"*|*"Connection timed out"*) echo "The server cannot reach the Ubuntu package mirrors (network or DNS)." ;;
     *"Unmet dependencies"*|*"held broken packages"*) echo "Installed packages conflict. Run: sudo apt-get -f install, then Retry." ;;
     *"No space left"*|*"no space left"*) echo "The disk is full: Tools › Clean up disk." ;;
+    *"IPv6 support not enabled"*) echo "This server's firewall has no IPv6 (IPV6=no in /etc/default/ufw, or no IPv6 in the kernel): IPv6 rules cannot be added here." ;;
     *) declare -F hc_explain >/dev/null && hc_explain "$1" ;;
   esac
 }
@@ -2826,7 +2827,6 @@ f2b_ban_since() {   # f2b_ban_since ip jail → "HH:MM" (or date) the ban starte
   [[ -z "$t" ]] && return 0
   if [[ "${t%% *}" == "$(date +%F)" ]]; then echo "${t:11:5}"; else echo "${t:5:11}"; fi
 }
-my_ip() { echo "${SSH_CLIENT%% *}"; }
 f2b_banned_rows() {   # prints the numbered (or plain with "-") table; sets F2B_ROWS
   local n=0 ip jails since me mark; me="$(my_ip)"
   mapfile -t F2B_ROWS < <(f2b_banned)
@@ -3197,8 +3197,8 @@ EOF
 # =============================================================================
 #  FIREWALL & SSH
 # =============================================================================
-rule_owner() { local t; t="$(sed -nE "s/.*comment 'ms:([a-z]+)'.*/\1/p" <<<"$1")"; case "$t" in web) echo "web proxy";; ssh) echo "SSH";; custom) echo "custom";; block) echo "block";; "") echo "-";; *) echo "${STAGE_TITLE[$t]:-$t}";; esac; }
-owner_label() { case "$1" in web) echo "web proxy";; ssh) echo "SSH";; custom|block|other) echo "$1";; *) echo "${STAGE_TITLE[$1]:-$1}";; esac; }
+rule_owner() { local t; t="$(sed -nE "s/.*comment 'ms:([a-z]+)'.*/\1/p" <<<"$1")"; case "$t" in web) echo "web proxy";; ssh) echo "SSH";; custom) echo "custom";; block) echo "block";; ip) echo "IP rule";; "") echo "-";; *) echo "${STAGE_TITLE[$t]:-$t}";; esac; }
+owner_label() { case "$1" in web) echo "web proxy";; ssh) echo "SSH";; ip) echo "IP rules";; custom|block|other) echo "$1";; *) echo "${STAGE_TITLE[$1]:-$1}";; esac; }
 
 menu_security() {
   local c
@@ -3381,6 +3381,100 @@ fw_restrict_port() {
     esac
   done
 }
+# ---- IP rules (tag ms:ip): one IP or network → one port/range or ALL ports → allow or deny ----
+ip_in_net() {   # ip_in_net ip net → 0 when ip is inside net (net may be a single IP)
+  python3 -c 'import ipaddress,sys
+try: sys.exit(0 if ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network(sys.argv[2], strict=False) else 1)
+except Exception: sys.exit(1)' "$1" "$2" 2>/dev/null
+}
+fw_ip_apply() {   # fw_ip_apply allow|deny ip port|ALL tcp|udp|both
+  local act="$1" ip="$2" port="$3" pr="$4" p docker=0 rc=0
+  [[ "$(state_get DOCKER_UFW_FIX)" == 1 ]] && docker=1      # Docker-published ports go through the route chain
+  if [[ "$port" == ALL ]]; then
+    if [[ "$act" == deny ]]; then
+      ufw prepend deny from "$ip" comment "ms:ip" || ufw insert 1 deny from "$ip" comment "ms:ip" || ufw deny from "$ip" comment "ms:ip" || rc=1
+      (( docker )) && { ufw route insert 1 deny from "$ip" comment "ms:ip" || ufw route deny from "$ip" comment "ms:ip"; }
+    else
+      ufw allow from "$ip" comment "ms:ip" || rc=1
+      (( docker )) && ufw route allow from "$ip" comment "ms:ip"
+    fi
+  else
+    for p in $( [[ "$pr" == both ]] && echo "tcp udp" || echo "$pr" ); do
+      if [[ "$act" == deny ]]; then
+        ufw prepend deny proto "$p" from "$ip" to any port "$port" comment "ms:ip" || ufw insert 1 deny proto "$p" from "$ip" to any port "$port" comment "ms:ip" || ufw deny proto "$p" from "$ip" to any port "$port" comment "ms:ip" || rc=1
+        (( docker )) && { ufw route insert 1 deny proto "$p" from "$ip" to any port "$port" comment "ms:ip" || ufw route deny proto "$p" from "$ip" to any port "$port" comment "ms:ip"; }
+      else
+        ufw allow proto "$p" from "$ip" to any port "$port" comment "ms:ip" || rc=1
+        (( docker )) && ufw route allow proto "$p" from "$ip" to any port "$port" comment "ms:ip"
+      fi
+    done
+  fi
+  return $rc
+}
+fw_ip_rule() {
+  local ip scope port pr c act me sp what
+  me="$(my_ip)"; sp="$(ssh_port)"
+  title "Rule for an IP"
+  ask ip "" "IP or network (e.g. 203.0.113.7 or 203.0.113.0/24)" || return
+  valid_ipcidr "$ip" || { warn "Not an IP or network."; return; }
+  PICK_ZERO="Back"; pick scope "" "Which ports for $ip?" "One port or range $STAR" "ALL ports"
+  case "$scope" in
+    1) while true; do
+         ask port "" "Port or range (e.g. 443 or 40000-40100)" || return
+         port="${port//-/:}"
+         if [[ "$port" =~ ^([0-9]+)(:([0-9]+))?$ ]] && valid_port "${BASH_REMATCH[1]}" && { [[ -z "${BASH_REMATCH[3]}" ]] || { valid_port "${BASH_REMATCH[3]}" && (( BASH_REMATCH[3] > BASH_REMATCH[1] )); }; }; then break; fi
+         warn "Enter a port 1–65535 or a range like 40000-40100."
+       done
+       PICK_ZERO="Default (TCP)"; pick c "" "Protocol:" "TCP $STAR" "UDP" "Both"
+       case "$c" in 2) pr=udp ;; 3) pr=both ;; *) pr=tcp ;; esac ;;
+    2) port=ALL; pr=any ;;
+    *) return ;;
+  esac
+  PICK_ZERO="Back"; pick c "" "Action:" "Allow" "Deny"
+  case "$c" in 1) act=allow ;; 2) act=deny ;; *) return ;; esac
+  # lock-out protection: never deny your own connection on SSH
+  if [[ "$act" == deny && -n "$me" ]] && ip_in_net "$me" "$ip"; then
+    if [[ "$port" == ALL || "$port" == "$sp" ]] || { [[ "$port" == *:* ]] && (( sp >= ${port%%:*} && sp <= ${port##*:} )); }; then
+      err "That would block your own connection ($me) on SSH port $sp — refusing (you'd be locked out)."; return
+    fi
+  fi
+  if [[ "$port" == ALL ]]; then what="ALL ports"; else what="${port//:/-}/$( [[ $pr == both ]] && echo "tcp+udp" || echo "$pr")"; fi
+  echo; printf '  %sSummary:%s %s%s%s %s → %s
+' "$C_BOLD" "$C_0" "$( [[ $act == allow ]] && echo "$C_G" || echo "$C_R")" "${act^^}" "$C_0" "$ip" "$what"
+  [[ "$act" == allow && "$port" == ALL ]] && warn "$ip gets full access to every port on this server (SSH and admin ports too). Only for addresses you fully trust."
+  [[ "$act" == deny ]] && info "Deny rules come first, so they win over any allow rule."
+  if [[ "$act" == allow ]] && { ufw_specs ip; ufw_specs block; } | grep -E "deny .*from $ip( |$)" | grep -q .; then
+    warn "$ip also has a deny rule, which wins. Remove it in 10) IP rules or 6) Unblock."
+  fi
+  PICK_ZERO="Back"; pick c "" "Apply?" "Apply $STAR"; (( c == 1 )) || return
+  run "${act^} $ip → $what" fw_ip_apply "$act" "$ip" "$port" "$pr" || return
+  ufw_active || warn "The firewall is OFF — the rule applies once it is switched on (Firewall on / off)."
+}
+fw_ip_rules() {
+  local specs=() i n line act port
+  while true; do
+    title "IP rules"
+    specs=(); mapfile -t specs < <(ufw_specs ip | grep -v '^ufw route ')
+    (( ${#specs[@]} == 0 )) && { info "No IP rules yet — add one with 9) Rule for an IP."; pause; return; }
+    printf '     %-7s %-30s %s
+' "ACTION" "IP / NETWORK" "PORTS"
+    for i in "${!specs[@]}"; do
+      rule_parse "${specs[$i]}"
+      if [[ "$R_PORT" == ALL ]]; then port="ALL ports"; else port="${R_PORT//:/-}/$R_PROTO"; fi
+      act="${R_ACT^^}"; printf '    %2d) %s%-6s%s %-30s %s
+' $((i+1)) "$( [[ $R_ACT == allow ]] && echo "$C_G" || echo "$C_R")" "$act" "$C_0" "$R_SRC" "$port"
+    done
+    echo "     0) Back"; choose n "${#specs[@]}" "Remove which"; (( n == 0 )) && return
+    line="${specs[$((n-1))]}"; rule_parse "$line"
+    local rsrc="$R_SRC" a="$R_ACT" rp="$R_PORT" rpr="$R_PROTO" r
+    ufw_delete_spec "$line"
+    while IFS= read -r r; do   # its Docker route twin, if any
+      rule_parse "$r"; (( R_ROUTE )) && [[ "$R_ACT" == "$a" && "$R_SRC" == "$rsrc" && "$R_PORT" == "$rp" && "$R_PROTO" == "$rpr" ]] && ufw_delete_spec "$r"
+    done < <(ufw_specs ip)
+    ok "Removed: ${a^^} $rsrc → $( [[ $rp == ALL ]] && echo "ALL ports" || echo "${rp//:/-}/$rpr")"; pause
+  done
+}
+
 fw_block() {
   local ip scope port proto me; me="$(my_ip)"
   title "Block an IP or network"
@@ -3434,17 +3528,21 @@ menu_firewall() {
     echo "    2) Rules by component                  6) Unblock an IP or network"
     echo "    3) Open a port                         7) Delete a rule"
     echo "    4) Restrict a port to chosen IPs       8) Re-apply rules for installed components"
+    echo "    9) Rule for an IP: allow or deny, one port or ALL ports $STAR"
+    echo "   10) IP rules: list / remove"
     echo "    0) Back"
-    choose c 8
+    choose c 10
     case "$c" in
       1) ufw show added 2>/dev/null | grep '^ufw ' | while IFS= read -r t; do printf '    %-56s owner: %s\n' "$(sed "s/^ufw //; s/ comment 'ms:.*'//" <<<"$t")" "$(rule_owner "$t")"; done; pause ;;
-      2) for t in ssh web jitsi owncloud openvpn wireguard custom block; do printf '  %s%s%s\n' "$C_BOLD" "$(owner_label "$t")$( [[ $t == web ]] && echo ' (80/443)')" "$C_0"; out="$(ufw_specs "$t")"; if [[ -n "$out" ]]; then printf '%s\n' "$out" | sed "s/^ufw /     /; s/ comment 'ms:.*'//"; else echo "     (none)"; fi; done; pause ;;
+      2) for t in ssh web jitsi owncloud openvpn wireguard ip custom block; do printf '  %s%s%s\n' "$C_BOLD" "$(owner_label "$t")$( [[ $t == web ]] && echo ' (80/443)')" "$C_0"; out="$(ufw_specs "$t")"; if [[ -n "$out" ]]; then printf '%s\n' "$out" | sed "s/^ufw /     /; s/ comment 'ms:.*'//"; else echo "     (none)"; fi; done; pause ;;
       3) fw_open_port; pause ;;
       4) fw_restrict_port ;;
       5) fw_block; pause ;;
       6) fw_unblock; pause ;;
       7) fw_delete_rule; pause ;;
       8) fw_reapply; pause ;;
+      9) fw_ip_rule; pause ;;
+      10) fw_ip_rules ;;
       0) return ;;
     esac
   done
