@@ -67,7 +67,7 @@ questions, using an answers file. That's optional; see *Answers file* below.
 
 ```
 ╔══════════════════════════════════════════════════════════════╗
-║  MASTER SCRIPT v3.3.4 | Ubuntu 24.04 | server                ║
+║  MASTER SCRIPT v3.3.6 | Ubuntu 24.04 | server                ║
 ╚══════════════════════════════════════════════════════════════╝
    1) Jitsi Meet      ✅ meet.example.com · 4 containers
    2) ownCloud        ⚠  cloud.example.com · certificate expires in 9 days
@@ -99,7 +99,7 @@ Nothing is installed or changed until you confirm the summary.
 | Summary | Every answer (passwords hidden) → `1) Start the install ★ · 2) Change an answer · 0) Back` | same |
 | 2 · Prerequisites | packages, Docker, web proxy (80/443), installed automatically | packages only |
 | 3 · Certificate | its own Let's Encrypt certificate | not needed |
-| 4 · Install & check | pinned version · firewall rules · **health check** | angristan installer · first client profile / QR code · **health check** |
+| 4 · Install & check | pinned version · firewall rules · **health check** | angristan installer · **health check** · then the first client's QR code, alone on a clean screen, until you press Enter |
 
 ```
  Summary — Jitsi Meet
@@ -197,6 +197,8 @@ also in each component's menu (**Health check**) and in **Firewall & SSH › 6**
         3) Open a port (or range)    7) Delete a rule
         4) Restrict a port to chosen IPs (allow-list: add / remove / open to everyone)
         8) Re-apply rules for installed components (keeps allow-lists and blocks)
+        9) Rule for an IP: IP → one port/range or ALL ports → Allow or Deny → summary
+       10) IP rules: list, pick one to remove
    4) SSH settings · 5) Automatic security updates
 ```
 
@@ -205,9 +207,14 @@ also in each component's menu (**Health check**) and in **Firewall & SSH › 6**
   re-applying rules keeps the restriction; Docker route rules follow it too.
 - **Blocks are placed first**, so a blocked IP stays blocked even on a port open to everyone.
 - **Port ranges** are supported, e.g. `40000-40100/udp`.
+- **Rule for an IP** (9): type the IP or network, choose one port/range (TCP, UDP or both) or
+  ALL ports, then Allow or Deny. Allowing an IP on ALL ports makes it fully trusted (a warning is
+  shown). Deny rules go first and also cover ports published by Docker (e.g. Jitsi's media port).
+  List and remove them in **IP rules** (10).
 - **Lockout protection:**
   - restricting the SSH port always keeps the IP you're connected from
-  - your own IP can't be removed from the SSH list or blocked
+  - your own IP can't be removed from the SSH list or blocked, and an IP rule can't deny your
+    own address on the SSH port (or on all ports)
   - the last SSH rule can't be deleted
   - turning the firewall on allows SSH first
   - turning it off needs `OFF` typed and leaves a local alert

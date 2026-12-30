@@ -14,7 +14,7 @@
 #               bash master_script.sh --help
 # =============================================================================
 
-MS_VERSION="3.3.4"
+MS_VERSION="3.3.6"
 
 # ---- paths (overridable for testing) ----------------------------------------
 MS_ETC="${MS_ETC:-/etc/master_script}"
@@ -111,6 +111,7 @@ err_explain() {   # plain-language meaning of well-known errors (apt first)
     *"Temporary failure resolving"*|*"Could not resolve"*|*"Failed to fetch"*|*"Connection timed out"*) echo "The server cannot reach the Ubuntu package mirrors (network or DNS)." ;;
     *"Unmet dependencies"*|*"held broken packages"*) echo "Installed packages conflict. Run: sudo apt-get -f install, then Retry." ;;
     *"No space left"*|*"no space left"*) echo "The disk is full: Tools › Clean up disk." ;;
+    *"IPv6 support not enabled"*) echo "This server's firewall has no IPv6 (IPV6=no in /etc/default/ufw, or no IPv6 in the kernel): IPv6 rules cannot be added here." ;;
     *) declare -F hc_explain >/dev/null && hc_explain "$1" ;;
   esac
 }
@@ -1845,11 +1846,17 @@ verify_openvpn() {
 # =============================================================================
 WG_SCRIPT="$MS_OPT/wg/wireguard-install.sh"
 wgi() { bash "$WG_SCRIPT" --no-color --log "$MS_OPT/wg/wireguard-install.log" "$@"; }
+# wg_show_qr client → the QR alone on a clean screen, and nothing printed after it until Enter
+#   (output arriving while a phone is aiming at the code makes it unreadable)
 wg_show_qr() {
   local f="$MS_WG_CLIENTS/$1.conf"
   [[ -f "$f" ]] || { warn "No config file for $1."; return 1; }
-  echo "  Scan with the WireGuard app (or import ${C_W}$f${C_0}):"
-  qrencode -t ansiutf8 <"$f" 2>/dev/null || warn "qrencode is not installed."
+  command -v qrencode >/dev/null 2>&1 || { warn "qrencode is not installed: import $f instead."; return 1; }
+  [[ -t 1 && -z "${MS_UNATTENDED:-}" ]] && printf '\033[H\033[2J\033[3J'
+  printf '\n  %sWireGuard · %s%s — open the WireGuard app › + › Scan from QR code\n\n' "$C_BOLD" "$1" "$C_0"
+  qrencode -t ansiutf8 <"$f"
+  printf '  Or import the file: %s%s%s\n' "$C_W" "$f" "$C_0"
+  [[ -n "${MS_UNATTENDED:-}" ]] || read -r -p "  Press Enter when you have scanned it… " _ || true
 }
 remove_legacy_wg_easy() {
   title "Remove the old wg-easy"
@@ -1892,12 +1899,16 @@ stage_wireguard() {
   wg_add_client "$Q_CLIENT" || warn "Add the client later: WireGuard › 1) Add client"
   if health_check wireguard; then gate_pass wireguard; steps_end; show_fw_added wireguard
   else gate_fail wireguard "$HC_FAIL"; return 1; fi
+  # the QR comes last, once the server is checked and nothing else will print
+  if [[ -f "$MS_WG_CLIENTS/$Q_CLIENT.conf" ]]; then
+    [[ -n "${MS_UNATTENDED:-}" ]] || { echo; read -r -p "  Press Enter to show the QR code for $Q_CLIENT… " _ || true; }
+    wg_show_qr "$Q_CLIENT"
+  fi
 }
 wg_add_client() {
   local c="$1"
   if wgi client add "$c" --output "$MS_WG_CLIENTS/$c.conf" >>"$MS_LOG" 2>&1; then
     chmod 600 "$MS_WG_CLIENTS/$c.conf"; ok "Client $c: ${C_W}$MS_WG_CLIENTS/$c.conf${C_0}"
-    wg_show_qr "$c"
   else return 1; fi
 }
 wg_nic() { local n; n="$(sed -n 's/^SERVER_WG_NIC=//p' /etc/wireguard/params 2>/dev/null)"; echo "${n:-wg0}"; }
@@ -2816,7 +2827,6 @@ f2b_ban_since() {   # f2b_ban_since ip jail → "HH:MM" (or date) the ban starte
   [[ -z "$t" ]] && return 0
   if [[ "${t%% *}" == "$(date +%F)" ]]; then echo "${t:11:5}"; else echo "${t:5:11}"; fi
 }
-my_ip() { echo "${SSH_CLIENT%% *}"; }
 f2b_banned_rows() {   # prints the numbered (or plain with "-") table; sets F2B_ROWS
   local n=0 ip jails since me mark; me="$(my_ip)"
   mapfile -t F2B_ROWS < <(f2b_banned)
@@ -3170,10 +3180,10 @@ EOF
     case "$c" in
       1) ask u "" "Client name" "client$(( $(find "$MS_WG_CLIENTS" -name '*.conf' 2>/dev/null | wc -l) + 1 ))" || continue
          valid_user "$u" || { warn "Letters, digits, . _ - only."; pause; continue; }
-         wg_add_client "$u" || err "Could not add $u (see Logs › WireGuard)."; pause ;;
+         if wg_add_client "$u"; then pause; wg_show_qr "$u"; else err "Could not add $u (see Logs › WireGuard)."; pause; fi ;;
       2) wgi client list; pause ;;
       3) wgi client list; ask u "" "Client to revoke" || continue; confirm_name "$u" && { run "Revoking $u" wgi client revoke "$u" && rm -f "$MS_WG_CLIENTS/$u.conf"; }; pause ;;
-      4) ls -1 "$MS_WG_CLIENTS" 2>/dev/null | sed 's/\.conf$//; s/^/   • /'; ask u "" "Client name" || continue; wg_show_qr "$u"; pause ;;
+      4) ls -1 "$MS_WG_CLIENTS" 2>/dev/null | sed 's/\.conf$//; s/^/   • /'; ask u "" "Client name" || continue; wg_show_qr "$u" || pause ;;
       5) wgi server status; pause ;;
       6) service_menu wireguard; pause ;;
       7) health_menu_item wireguard; pause ;;
@@ -3187,8 +3197,8 @@ EOF
 # =============================================================================
 #  FIREWALL & SSH
 # =============================================================================
-rule_owner() { local t; t="$(sed -nE "s/.*comment 'ms:([a-z]+)'.*/\1/p" <<<"$1")"; case "$t" in web) echo "web proxy";; ssh) echo "SSH";; custom) echo "custom";; block) echo "block";; "") echo "-";; *) echo "${STAGE_TITLE[$t]:-$t}";; esac; }
-owner_label() { case "$1" in web) echo "web proxy";; ssh) echo "SSH";; custom|block|other) echo "$1";; *) echo "${STAGE_TITLE[$1]:-$1}";; esac; }
+rule_owner() { local t; t="$(sed -nE "s/.*comment 'ms:([a-z]+)'.*/\1/p" <<<"$1")"; case "$t" in web) echo "web proxy";; ssh) echo "SSH";; custom) echo "custom";; block) echo "block";; ip) echo "IP rule";; "") echo "-";; *) echo "${STAGE_TITLE[$t]:-$t}";; esac; }
+owner_label() { case "$1" in web) echo "web proxy";; ssh) echo "SSH";; ip) echo "IP rules";; custom|block|other) echo "$1";; *) echo "${STAGE_TITLE[$1]:-$1}";; esac; }
 
 menu_security() {
   local c
@@ -3371,6 +3381,100 @@ fw_restrict_port() {
     esac
   done
 }
+# ---- IP rules (tag ms:ip): one IP or network → one port/range or ALL ports → allow or deny ----
+ip_in_net() {   # ip_in_net ip net → 0 when ip is inside net (net may be a single IP)
+  python3 -c 'import ipaddress,sys
+try: sys.exit(0 if ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network(sys.argv[2], strict=False) else 1)
+except Exception: sys.exit(1)' "$1" "$2" 2>/dev/null
+}
+fw_ip_apply() {   # fw_ip_apply allow|deny ip port|ALL tcp|udp|both
+  local act="$1" ip="$2" port="$3" pr="$4" p docker=0 rc=0
+  [[ "$(state_get DOCKER_UFW_FIX)" == 1 ]] && docker=1      # Docker-published ports go through the route chain
+  if [[ "$port" == ALL ]]; then
+    if [[ "$act" == deny ]]; then
+      ufw prepend deny from "$ip" comment "ms:ip" || ufw insert 1 deny from "$ip" comment "ms:ip" || ufw deny from "$ip" comment "ms:ip" || rc=1
+      (( docker )) && { ufw route insert 1 deny from "$ip" comment "ms:ip" || ufw route deny from "$ip" comment "ms:ip"; }
+    else
+      ufw allow from "$ip" comment "ms:ip" || rc=1
+      (( docker )) && ufw route allow from "$ip" comment "ms:ip"
+    fi
+  else
+    for p in $( [[ "$pr" == both ]] && echo "tcp udp" || echo "$pr" ); do
+      if [[ "$act" == deny ]]; then
+        ufw prepend deny proto "$p" from "$ip" to any port "$port" comment "ms:ip" || ufw insert 1 deny proto "$p" from "$ip" to any port "$port" comment "ms:ip" || ufw deny proto "$p" from "$ip" to any port "$port" comment "ms:ip" || rc=1
+        (( docker )) && { ufw route insert 1 deny proto "$p" from "$ip" to any port "$port" comment "ms:ip" || ufw route deny proto "$p" from "$ip" to any port "$port" comment "ms:ip"; }
+      else
+        ufw allow proto "$p" from "$ip" to any port "$port" comment "ms:ip" || rc=1
+        (( docker )) && ufw route allow proto "$p" from "$ip" to any port "$port" comment "ms:ip"
+      fi
+    done
+  fi
+  return $rc
+}
+fw_ip_rule() {
+  local ip scope port pr c act me sp what
+  me="$(my_ip)"; sp="$(ssh_port)"
+  title "Rule for an IP"
+  ask ip "" "IP or network (e.g. 203.0.113.7 or 203.0.113.0/24)" || return
+  valid_ipcidr "$ip" || { warn "Not an IP or network."; return; }
+  PICK_ZERO="Back"; pick scope "" "Which ports for $ip?" "One port or range $STAR" "ALL ports"
+  case "$scope" in
+    1) while true; do
+         ask port "" "Port or range (e.g. 443 or 40000-40100)" || return
+         port="${port//-/:}"
+         if [[ "$port" =~ ^([0-9]+)(:([0-9]+))?$ ]] && valid_port "${BASH_REMATCH[1]}" && { [[ -z "${BASH_REMATCH[3]}" ]] || { valid_port "${BASH_REMATCH[3]}" && (( BASH_REMATCH[3] > BASH_REMATCH[1] )); }; }; then break; fi
+         warn "Enter a port 1–65535 or a range like 40000-40100."
+       done
+       PICK_ZERO="Default (TCP)"; pick c "" "Protocol:" "TCP $STAR" "UDP" "Both"
+       case "$c" in 2) pr=udp ;; 3) pr=both ;; *) pr=tcp ;; esac ;;
+    2) port=ALL; pr=any ;;
+    *) return ;;
+  esac
+  PICK_ZERO="Back"; pick c "" "Action:" "Allow" "Deny"
+  case "$c" in 1) act=allow ;; 2) act=deny ;; *) return ;; esac
+  # lock-out protection: never deny your own connection on SSH
+  if [[ "$act" == deny && -n "$me" ]] && ip_in_net "$me" "$ip"; then
+    if [[ "$port" == ALL || "$port" == "$sp" ]] || { [[ "$port" == *:* ]] && (( sp >= ${port%%:*} && sp <= ${port##*:} )); }; then
+      err "That would block your own connection ($me) on SSH port $sp — refusing (you'd be locked out)."; return
+    fi
+  fi
+  if [[ "$port" == ALL ]]; then what="ALL ports"; else what="${port//:/-}/$( [[ $pr == both ]] && echo "tcp+udp" || echo "$pr")"; fi
+  echo; printf '  %sSummary:%s %s%s%s %s → %s
+' "$C_BOLD" "$C_0" "$( [[ $act == allow ]] && echo "$C_G" || echo "$C_R")" "${act^^}" "$C_0" "$ip" "$what"
+  [[ "$act" == allow && "$port" == ALL ]] && warn "$ip gets full access to every port on this server (SSH and admin ports too). Only for addresses you fully trust."
+  [[ "$act" == deny ]] && info "Deny rules come first, so they win over any allow rule."
+  if [[ "$act" == allow ]] && { ufw_specs ip; ufw_specs block; } | grep -E "deny .*from $ip( |$)" | grep -q .; then
+    warn "$ip also has a deny rule, which wins. Remove it in 10) IP rules or 6) Unblock."
+  fi
+  PICK_ZERO="Back"; pick c "" "Apply?" "Apply $STAR"; (( c == 1 )) || return
+  run "${act^} $ip → $what" fw_ip_apply "$act" "$ip" "$port" "$pr" || return
+  ufw_active || warn "The firewall is OFF — the rule applies once it is switched on (Firewall on / off)."
+}
+fw_ip_rules() {
+  local specs=() i n line act port
+  while true; do
+    title "IP rules"
+    specs=(); mapfile -t specs < <(ufw_specs ip | grep -v '^ufw route ')
+    (( ${#specs[@]} == 0 )) && { info "No IP rules yet — add one with 9) Rule for an IP."; pause; return; }
+    printf '     %-7s %-30s %s
+' "ACTION" "IP / NETWORK" "PORTS"
+    for i in "${!specs[@]}"; do
+      rule_parse "${specs[$i]}"
+      if [[ "$R_PORT" == ALL ]]; then port="ALL ports"; else port="${R_PORT//:/-}/$R_PROTO"; fi
+      act="${R_ACT^^}"; printf '    %2d) %s%-6s%s %-30s %s
+' $((i+1)) "$( [[ $R_ACT == allow ]] && echo "$C_G" || echo "$C_R")" "$act" "$C_0" "$R_SRC" "$port"
+    done
+    echo "     0) Back"; choose n "${#specs[@]}" "Remove which"; (( n == 0 )) && return
+    line="${specs[$((n-1))]}"; rule_parse "$line"
+    local rsrc="$R_SRC" a="$R_ACT" rp="$R_PORT" rpr="$R_PROTO" r
+    ufw_delete_spec "$line"
+    while IFS= read -r r; do   # its Docker route twin, if any
+      rule_parse "$r"; (( R_ROUTE )) && [[ "$R_ACT" == "$a" && "$R_SRC" == "$rsrc" && "$R_PORT" == "$rp" && "$R_PROTO" == "$rpr" ]] && ufw_delete_spec "$r"
+    done < <(ufw_specs ip)
+    ok "Removed: ${a^^} $rsrc → $( [[ $rp == ALL ]] && echo "ALL ports" || echo "${rp//:/-}/$rpr")"; pause
+  done
+}
+
 fw_block() {
   local ip scope port proto me; me="$(my_ip)"
   title "Block an IP or network"
@@ -3424,17 +3528,21 @@ menu_firewall() {
     echo "    2) Rules by component                  6) Unblock an IP or network"
     echo "    3) Open a port                         7) Delete a rule"
     echo "    4) Restrict a port to chosen IPs       8) Re-apply rules for installed components"
+    echo "    9) Rule for an IP: allow or deny, one port or ALL ports $STAR"
+    echo "   10) IP rules: list / remove"
     echo "    0) Back"
-    choose c 8
+    choose c 10
     case "$c" in
       1) ufw show added 2>/dev/null | grep '^ufw ' | while IFS= read -r t; do printf '    %-56s owner: %s\n' "$(sed "s/^ufw //; s/ comment 'ms:.*'//" <<<"$t")" "$(rule_owner "$t")"; done; pause ;;
-      2) for t in ssh web jitsi owncloud openvpn wireguard custom block; do printf '  %s%s%s\n' "$C_BOLD" "$(owner_label "$t")$( [[ $t == web ]] && echo ' (80/443)')" "$C_0"; out="$(ufw_specs "$t")"; if [[ -n "$out" ]]; then printf '%s\n' "$out" | sed "s/^ufw /     /; s/ comment 'ms:.*'//"; else echo "     (none)"; fi; done; pause ;;
+      2) for t in ssh web jitsi owncloud openvpn wireguard ip custom block; do printf '  %s%s%s\n' "$C_BOLD" "$(owner_label "$t")$( [[ $t == web ]] && echo ' (80/443)')" "$C_0"; out="$(ufw_specs "$t")"; if [[ -n "$out" ]]; then printf '%s\n' "$out" | sed "s/^ufw /     /; s/ comment 'ms:.*'//"; else echo "     (none)"; fi; done; pause ;;
       3) fw_open_port; pause ;;
       4) fw_restrict_port ;;
       5) fw_block; pause ;;
       6) fw_unblock; pause ;;
       7) fw_delete_rule; pause ;;
       8) fw_reapply; pause ;;
+      9) fw_ip_rule; pause ;;
+      10) fw_ip_rules ;;
       0) return ;;
     esac
   done
