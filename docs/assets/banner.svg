@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="260" viewBox="0 0 1200 260" role="img" aria-label="master_script — guided server setup for Ubuntu">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b1f4d"/><stop offset=".55" stop-color="#1546b8"/><stop offset="1" stop-color="#0ea5e9"/></linearGradient>
+    <linearGradient id="gl" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".18"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+  </defs>
+  <rect width="1200" height="260" rx="22" fill="url(#bg)"/>
+  <g fill="none" stroke="#7dd3fc" stroke-opacity=".18" stroke-width="1">
+    <path d="M0 52H1200M0 104H1200M0 156H1200M0 208H1200"/><path d="M150 0V260M300 0V260M450 0V260M600 0V260M750 0V260M900 0V260M1050 0V260"/>
+  </g>
+  <g fill="#7dd3fc"><circle cx="980" cy="60" r="4"/><circle cx="1060" cy="120" r="3"/><circle cx="910" cy="190" r="3.5"/><circle cx="1120" cy="200" r="2.5"/><circle cx="1010" cy="160" r="2"/></g>
+  <g fill="none" stroke="#7dd3fc" stroke-opacity=".45"><path d="M980 60L1060 120L1010 160L910 190M1060 120L1120 200"/></g>
+  <rect width="1200" height="130" rx="22" fill="url(#gl)"/>
+  <g transform="translate(70 62)">
+    <rect width="96" height="96" rx="20" fill="#0b1f4d" fill-opacity=".55" stroke="#7dd3fc" stroke-opacity=".6"/>
+    <text x="18" y="62" font-family="DejaVu Sans Mono,Menlo,Consolas,monospace" font-size="40" font-weight="bold" fill="#7dd3fc">&gt;_</text>
+  </g>
+  <text x="196" y="112" font-family="Verdana,DejaVu Sans,sans-serif" font-size="52" font-weight="bold" fill="#fff">master_script</text>
+  <text x="198" y="152" font-family="Verdana,DejaVu Sans,sans-serif" font-size="22" fill="#e0f2fe">Guided server setup for Ubuntu 24.04 / 26.04</text>
+  <g font-family="Verdana,DejaVu Sans,sans-serif" font-size="16" font-weight="bold">
+    <rect x="198" y="178" width="132" height="34" rx="17" fill="#22c55e"/><text x="264" y="200" fill="#fff" text-anchor="middle">Jitsi Meet</text>
+    <rect x="342" y="178" width="120" height="34" rx="17" fill="#f59e0b"/><text x="402" y="200" fill="#fff" text-anchor="middle">ownCloud</text>
+    <rect x="474" y="178" width="116" height="34" rx="17" fill="#a855f7"/><text x="532" y="200" fill="#fff" text-anchor="middle">OpenVPN</text>
+    <rect x="602" y="178" width="128" height="34" rx="17" fill="#ec4899"/><text x="666" y="200" fill="#fff" text-anchor="middle">WireGuard</text>
+    <rect x="742" y="178" width="176" height="34" rx="17" fill="#ef4444"/><text x="830" y="200" fill="#fff" text-anchor="middle">UFW + fail2ban</text>
+  </g>
+</svg>
